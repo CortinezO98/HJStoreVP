@@ -295,7 +295,17 @@ def apply_wompi_transaction(db: Session, order: Order, tx: dict) -> dict:
         raise HTTPException(status_code=409, detail="Referencia o monto inconsistente; conciliación requerida")
     if order.payment_method not in (None, "wompi"):
         raise HTTPException(status_code=409, detail="El pedido usa otra pasarela")
+    failed_attempt = provider_status in ("DECLINED", "ERROR", "VOIDED")
     if order.payment_ref and str(order.payment_ref) != str(tx_id):
+        # Wompi puede notificar varios intentos con la misma referencia.
+        # Una notificación tardía de otro intento fallido no revierte un pago.
+        if failed_attempt and order.status in (
+            OrderStatus.PAID, OrderStatus.PREPARING,
+            OrderStatus.SHIPPED, OrderStatus.DELIVERED,
+        ):
+            return {"status": "paid", "changed": False}
+        # Una aprobación distinta requiere conciliación; nunca se registra
+        # como una segunda venta ni se altera la referencia del primer pago.
         raise HTTPException(status_code=409, detail="Otra transacción ya vinculada al pedido")
 
     if provider_status == "APPROVED":
@@ -303,13 +313,16 @@ def apply_wompi_transaction(db: Session, order: Order, tx: dict) -> dict:
             raise HTTPException(status_code=409, detail="Pago tardío en pedido cancelado; conciliación requerida")
         changed = mark_paid(db, order, "wompi", str(tx_id))
         return {"status": "paid", "changed": changed}
-    if provider_status in ("DECLINED", "ERROR", "VOIDED"):
+    if failed_attempt:
         if order.status == OrderStatus.PENDING:
-            changed = cancel_web_order(
-                db, order, f"Wompi {provider_status}", provider_confirmed_failure=True
-            )
-            order.payment_ref = str(tx_id)
-            return {"status": "cancelled", "changed": changed}
+            # Un fallo del intento no demuestra el fracaso definitivo del pedido:
+            # Wompi permite reintentar con otro ID y la misma referencia.
+            # Conservar la reserva y no vincular el ID del intento rechazado.
+            # El worker de expiración excluye pedidos con método iniciado.
+            changed = order.payment_method is None
+            if changed:
+                order.payment_method = "wompi"
+            return {"status": "pending", "changed": changed}
         if order.status == OrderStatus.CANCELLED:
             return {"status": "cancelled", "changed": False}
         raise HTTPException(status_code=409, detail="Pedido pagado con resultado contradictorio")
