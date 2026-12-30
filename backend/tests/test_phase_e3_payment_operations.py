@@ -3,16 +3,19 @@
 No llama a Wompi ni a transportadoras; SQLite efímera obligatoria por conftest.
 """
 from uuid import uuid4
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
+from app.api.v1.endpoints import payments
 from app.api.v1.endpoints.payments import apply_wompi_transaction
+from app.core.deps import require_super_admin
 from app.models.models import (
     Inventory, Order, OrderStatus, OrderStockReservation, PostSaleCase, Shipment,
-    StockMovement,
+    StockMovement, WompiPaymentAttempt, WompiPaymentObservation,
 )
-from app.services.stock_reservations import lock_web_order
+from app.services.stock_reservations import cancel_web_order, lock_web_order
 from tests.test_main import (
     TestingSession, TestWebOrderStockReservations as StockFixture,
     setup_db, client, auth_headers,
@@ -86,14 +89,26 @@ def test_approved_payment_replay_keeps_single_reservation(client, auth_headers):
     assert _snapshot(order["id"], inv_id) == settled
 
 
-def test_declined_payment_replay_releases_stock_only_once(client, auth_headers):
+@pytest.mark.parametrize("failed_status", ["DECLINED", "ERROR", "VOIDED"])
+def test_failed_attempt_preserves_reservation_then_retry_can_succeed(client, auth_headers, failed_status):
     order, inv_id = _order(client, auth_headers)
-    transaction = _tx(order, "DECLINED")
-    assert _apply(order["id"], transaction) == {"status": "cancelled", "changed": True}
-    cancelled = _snapshot(order["id"], inv_id)
-    assert cancelled[:3] == (OrderStatus.CANCELLED, 5, ("released",))
-    assert _apply(order["id"], transaction) == {"status": "cancelled", "changed": False}
-    assert _snapshot(order["id"], inv_id) == cancelled
+    failed = _tx(order, failed_status)
+    before = _snapshot(order["id"], inv_id)
+    assert _apply(order["id"], failed) == {"status": "pending", "changed": True}
+    assert _snapshot(order["id"], inv_id) == before
+    assert _apply(order["id"], failed) == {"status": "pending", "changed": False}
+    assert _snapshot(order["id"], inv_id) == before
+    approved = _tx(order, id=failed["id"] + "-RETRY")
+    assert _apply(order["id"], approved) == {"status": "paid", "changed": True}
+    settled = _snapshot(order["id"], inv_id)
+    assert settled[:3] == (OrderStatus.PAID, 3, ("committed",))
+    assert _apply(order["id"], failed) == {"status": "paid", "changed": False}
+    assert _apply(order["id"], approved) == {"status": "paid", "changed": False}
+    assert _snapshot(order["id"], inv_id) == settled
+    with pytest.raises(HTTPException) as error:
+        _apply(order["id"], _tx(order, id=failed["id"] + "-DUPLICATE"))
+    assert error.value.status_code == 409
+    assert _snapshot(order["id"], inv_id) == settled
 
 
 @pytest.mark.parametrize("change", [
@@ -111,20 +126,30 @@ def test_mismatched_provider_transaction_cannot_change_order(client, auth_header
     assert _snapshot(order["id"], inv_id) == before
 
 
-def test_paid_order_rejects_contradictory_decline(client, auth_headers):
+@pytest.mark.parametrize("contradictory", ["DECLINED", "ERROR", "VOIDED", "PENDING"])
+def test_paid_order_rejects_contradictory_status(client, auth_headers, contradictory):
     order, inv_id = _order(client, auth_headers)
     assert _apply(order["id"], _tx(order))["changed"]
     before = _snapshot(order["id"], inv_id)
     with pytest.raises(HTTPException) as error:
-        _apply(order["id"], _tx(order, "DECLINED"))
+        _apply(order["id"], _tx(order, contradictory))
     assert error.value.status_code == 409
     assert _snapshot(order["id"], inv_id) == before
 
 
 def test_cancelled_order_rejects_late_payment(client, auth_headers):
     order, inv_id = _order(client, auth_headers)
-    assert _apply(order["id"], _tx(order, "DECLINED"))["changed"]
+    # Cancelar un pedido sin pago iniciado, no por un intento rechazado.
+    db = TestingSession()
+    try:
+        locked = lock_web_order(db, order["id"])
+        assert locked.payment_method is None
+        assert cancel_web_order(db, locked, "Cancelación de prueba sin pago iniciado")
+        db.commit()
+    finally:
+        db.close()
     before = _snapshot(order["id"], inv_id)
+    assert before[:3] == (OrderStatus.CANCELLED, 5, ("released",))
     with pytest.raises(HTTPException) as error:
         _apply(order["id"], _tx(order, "APPROVED"))
     assert error.value.status_code == 409
@@ -153,3 +178,64 @@ def test_pending_cannot_dispatch_or_open_refund_case(client, auth_headers):
     finally:
         db.close()
     assert _snapshot(order["id"], inv_id)[:3] == (OrderStatus.PENDING, 3, ("held",))
+
+
+def test_admin_reconciliation_recovers_verified_retry(client, auth_headers, monkeypatch):
+    order, inv_id = _order(client, auth_headers)
+    # Solo simular autorización para probar transición y auditoría. La protección
+    # de la ruta se prueba aparte sin credenciales.
+    actor = 123
+    monkeypatch.setitem(client.app.dependency_overrides, require_super_admin,
+                        lambda: SimpleNamespace(id=actor))
+    monkeypatch.setattr(payments, "wompi_enabled", lambda: True)
+    monkeypatch.setattr(payments.settings, "WOMPI_ENV", "sandbox")
+    failed = _tx(order, "DECLINED")
+    approved = _tx(order, id=failed["id"] + "-RETRY")
+    other = _tx(order, id="FOREIGN-TX", reference="OTHER-ORDER")
+    responses = {tx["id"]: tx for tx in (failed, approved, other)}
+    async def fake_fetch(identifier):
+        return responses[identifier]
+    monkeypatch.setattr(payments, "get_wompi_transaction", fake_fetch)
+    path = "/api/v1/payments/wompi/admin-reconcile"
+
+    def reconcile(identifier):
+        return client.post(path, json={
+            "order_number": order["order_number"], "transaction_id": identifier,
+        }, headers=auth_headers)
+
+    before = _snapshot(order["id"], inv_id)
+    assert reconcile(other["id"]).status_code == 409
+    assert _snapshot(order["id"], inv_id) == before
+    response = reconcile(failed["id"])
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "pending"
+    assert _snapshot(order["id"], inv_id) == before
+    response = reconcile(approved["id"])
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "paid", "changed": True}
+    settled = _snapshot(order["id"], inv_id)
+    assert settled[:3] == (OrderStatus.PAID, 3, ("committed",))
+    assert reconcile(approved["id"]).json() == {"status": "paid", "changed": False}
+    assert _snapshot(order["id"], inv_id) == settled
+    db = TestingSession()
+    try:
+        attempts = db.query(WompiPaymentAttempt).filter_by(order_id=order["id"]).all()
+        assert {a.transaction_id for a in attempts} == {failed["id"], approved["id"]}
+        observations = db.query(WompiPaymentObservation).filter(
+            WompiPaymentObservation.attempt_id.in_([a.id for a in attempts])
+        ).all()
+        assert len(observations) == 2
+        assert all(a.actor_user_id == actor and a.source == "admin" for a in observations)
+    finally:
+        db.close()
+
+
+def test_admin_reconciliation_requires_authentication(client, monkeypatch):
+    def tripwire(*args, **kwargs):
+        pytest.fail("Una petición anónima no debe consultar Wompi")
+    monkeypatch.setattr(payments, "wompi_enabled", tripwire)
+    client.cookies.clear()
+    response = client.post("/api/v1/payments/wompi/admin-reconcile", json={
+        "order_number": "WEB-TEST", "transaction_id": "TEST-ID",
+    })
+    assert response.status_code in (401, 403)

@@ -1,0 +1,32 @@
+name: Seguridad - imagen backend
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'fix/prod-readiness-*']
+  workflow_dispatch:
+  schedule:
+    - cron: '17 8 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  backend-os:
+    name: Imagen backend - OS y paridad Python
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Validar contexto y pruebas del gate
+        run: |
+          python3 -B scripts/ci/verify_production_context.py
+          python3 -B -m unittest discover -s scripts/ci -p test_verify_container_os.py -v
+      - name: Construir la imagen exacta de produccion
+        run: |
+          docker buildx build --load --platform linux/amd64 --pull --no-cache --progress=plain --file backend/Dockerfile.production --tag hjstorevp-ci-backend:gate backend
+      - name: Escanear OS sin exclusiones y verificar inventario instalado
+        run: python3 -B scripts/ci/verify_container_os.py --image hjstorevp-ci-backend:gate

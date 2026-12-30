@@ -7,6 +7,10 @@ from sqlalchemy.exc import OperationalError
 
 from app.api.v1.endpoints import orders
 
+from uuid import uuid4 as _test_retry_uuid4
+
+_TEST_CHECKOUT_RETRY_KEY = _test_retry_uuid4().hex
+
 
 def sql_error(code):
     return OperationalError(
@@ -32,7 +36,7 @@ def call_order(db, request):
     return orders.create_web_order(
         data=object(),
         request=request,
-        idempotency_key="synthetic-key-123456789",
+        idempotency_key=_TEST_CHECKOUT_RETRY_KEY,
         db=db,
         current_user=SimpleNamespace(id=42),
     )

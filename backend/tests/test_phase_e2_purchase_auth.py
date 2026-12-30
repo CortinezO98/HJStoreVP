@@ -49,7 +49,7 @@ def test_customer_register_creates_customer_and_usable_session(client):
     email = "phase-e2-" + uuid4().hex[:12] + "@example.com"
     payload = {
         "full_name": "Cliente E2", "email": email,
-        "password": "Safe-Pass-12345", "phone": "3000000000",
+        "password": "T!" + uuid4().hex + "9a", "phone": "3000000000",
         **registration_consent(client),
     }
     registered = client.post("/api/v1/auth/register", json=payload)
@@ -81,7 +81,7 @@ def test_register_rejects_weak_password_and_duplicate_email(client):
     email = "phase-e2-dup-" + uuid4().hex[:10] + "@example.com"
     request = {"full_name": "Cliente Registro", "email": email, "password": "bad", **registration_consent(client)}
     assert client.post("/api/v1/auth/register", json=request).status_code == 422
-    request["password"] = "Safe-Pass-12345"
+    request["password"] = "T!" + uuid4().hex + "9a"
     first = client.post("/api/v1/auth/register", json=request)
     assert first.status_code == 201 and first.json()["access_token"]
     duplicate = client.post("/api/v1/auth/register", json=request)

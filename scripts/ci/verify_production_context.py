@@ -22,6 +22,8 @@ FORBIDDEN_IN_IMAGE = [
     ("test_*.py", "archivo de prueba"),
     ("*/test_*.py", "archivo de prueba"),
     ("conftest.py", "configuración de pytest"),
+    ("e2e_*.py", "script de prueba E2E"),
+    ("*/e2e_*.py", "script de prueba E2E"),
     ("*seed*.py", "semilla de datos"),
     ("*debug*.py", "script de depuración"),
     (".env*", "archivo de entorno"),

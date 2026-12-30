@@ -1,4 +1,3 @@
-import { formatCOP } from '../../utils/currency'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeftRight, ChevronDown, ChevronUp, MessageSquareWarning } from 'lucide-react'
@@ -14,7 +13,9 @@ const REFUNDS = {
   pending_external: 'Reembolso pendiente de gestión externa',
   externally_recorded: 'Reembolso externo registrado por administración',
 }
-const COP = formatCOP
+const COP = value => new Intl.NumberFormat('es-CO', {
+  style: 'currency', currency: 'COP', minimumFractionDigits: 2, maximumFractionDigits: 2,
+}).format(Number(value) || 0)
 
 function SubmitCase({ order, onSuccess }) {
   const [kind, setKind] = useState('return')
@@ -121,7 +122,7 @@ export default function PostSaleCustomer({ order }) {
             <p className="text-sm text-neutral-700 mt-2">{item.reason}</p>
             {item.product_name && <p className="text-xs text-neutral-500 mt-1">{item.product_name} · {item.qty} unidad(es)</p>}
             <p className="text-xs text-neutral-500 mt-2">{REFUNDS[item.refund_status] || item.refund_status}
-              {item.refund_amount!=null && ` · Importe de artículos: ${COP(item.refund_amount)}`}
+              {item.refund_amount!=null && ` · ${item.refund_status === 'not_requested' ? 'Importe estimado de mercancía' : 'Importe reservado de mercancía'}: ${COP(item.refund_amount)}`}
             </p>
             <ol className="border-l-2 border-neutral-200 pl-4 mt-4 space-y-2">
               {item.events.map(event=>(

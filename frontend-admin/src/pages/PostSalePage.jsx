@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeftRight, RefreshCw, PackageCheck, CircleAlert, ShieldCheck } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { postSaleApi } from '../services/api'
+import { normalizedRefundAmount, refundAmountMatches } from '../utils/refundAmount'
 
 const STATUSES = {
   submitted: 'Recibida', under_review: 'En revisión', approved: 'Aprobada',
@@ -13,7 +14,7 @@ const REFUND = {
   pending_external: 'Pendiente de gestión externa',
   externally_recorded: 'Registrado externamente',
 }
-const COP = value => new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 })
+const COP = value => new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', minimumFractionDigits: 2, maximumFractionDigits: 2 })
   .format(Number(value) || 0)
 const dateText = date => date ? new Date(date).toLocaleString('es-CO', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
 
@@ -22,7 +23,9 @@ function CaseDetail({ item, onUpdated }) {
   const [note, setNote] = useState('')
   const [condition, setCondition] = useState('resellable')
   const [externalReference, setExternalReference] = useState('')
+  const [confirmedAmount, setConfirmedAmount] = useState('')
   const [confirmed, setConfirmed] = useState(false)
+  const amountMatches = refundAmountMatches(item.refund_amount, confirmedAmount)
   const actions = useMutation({
     mutationFn: ({ action, payload }) => {
       if (action === 'review') return postSaleApi.review(item.id, payload)
@@ -36,6 +39,7 @@ function CaseDetail({ item, onUpdated }) {
       setNote('')
       setConfirmed(false)
       setExternalReference('')
+      setConfirmedAmount('')
       onUpdated()
     },
     onError: error => {
@@ -51,10 +55,16 @@ function CaseDetail({ item, onUpdated }) {
     } else if (target === 'refund_pending') {
       actions.mutate({ action: 'requestRefund', payload: { note } })
     } else if (target === 'refund_record') {
+      if (!confirmed || !amountMatches || item.refund_status !== 'pending_external') {
+        toast.error('Verifica el importe externo exacto en COP antes de registrar')
+        return
+      }
       actions.mutate({ action: 'recordRefund', payload: {
         external_reference: externalReference,
         confirmation_note: note,
         explicitly_verified_externally: confirmed,
+        confirmed_amount: normalizedRefundAmount(confirmedAmount),
+        confirmed_currency: 'COP',
       } })
     } else {
       actions.mutate({ action: 'review', payload: { status: target, note } })
@@ -80,7 +90,7 @@ function CaseDetail({ item, onUpdated }) {
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm bg-slate-50 p-4 border border-slate-200">
       <p><span className="block text-xs text-slate-500">Pedido</span><strong>{item.order_number}</strong></p>
       <p><span className="block text-xs text-slate-500">Artículo / cantidad</span><strong>{item.product_name || 'Incidencia general'} · {item.qty || '—'}</strong></p>
-      <p><span className="block text-xs text-slate-500">Importe de artículos</span><strong>{item.refund_amount == null ? 'No aplica' : COP(item.refund_amount)}</strong></p>
+      <p><span className="block text-xs text-slate-500">{item.refund_status === 'not_requested' ? 'Importe estimado de mercancía' : 'Importe reservado de mercancía'}</span><strong>{item.refund_amount == null ? 'No aplica' : COP(item.refund_amount)}</strong></p>
       <p><span className="block text-xs text-slate-500">Reembolso</span><strong>{REFUND[item.refund_status] || item.refund_status}</strong></p>
     </div>
     <div className="text-sm">
@@ -96,7 +106,7 @@ function CaseDetail({ item, onUpdated }) {
         <div>
           <label htmlFor={`post-action-${item.id}`} className="text-xs font-bold block mb-1">Acción administrativa</label>
           <select id={`post-action-${item.id}`} className="input" value={target} required
-            onChange={e => { setTarget(e.target.value); setConfirmed(false) }}>
+            onChange={e => { setTarget(e.target.value); setConfirmed(false); setConfirmedAmount(''); setExternalReference('') }}>
             <option value="">Selecciona una acción</option>
             {choices.map(([key,label]) => <option key={key} value={key}>{label}</option>)}
           </select>
@@ -111,15 +121,30 @@ function CaseDetail({ item, onUpdated }) {
           <p className="text-xs text-amber-800 mt-2">Confirma que recibiste físicamente los productos antes de registrar esta operación.</p>
         </div>}
         {target === 'refund_pending' && <p className="bg-amber-50 text-amber-800 text-xs p-3">
-          Esta acción solo registra una solicitud de reembolso. No envía dinero a ninguna cuenta.
+          Esta acción fija el importe neto definitivo de mercancía. Espera la confirmación
+          del sistema antes de tramitar ese valor fuera de HJStoreVP. No envía dinero.
         </p>}
         {target === 'refund_record' && <>
           <div><label htmlFor={`post-extref-${item.id}`} className="text-xs font-bold block mb-1">Referencia externa comprobada</label>
             <input id={`post-extref-${item.id}`} className="input" minLength={5} maxLength={180}
-              required value={externalReference} onChange={e=>setExternalReference(e.target.value)} /></div>
+              required value={externalReference} onChange={e=>{setExternalReference(e.target.value);setConfirmed(false)}} /></div>
+          <div>
+            <label htmlFor={`post-confirmed-amount-${item.id}`} className="text-xs font-bold block mb-1">Importe efectivamente reembolsado (COP)</label>
+            <input id={`post-confirmed-amount-${item.id}`} className="input" type="text" inputMode="decimal"
+              maxLength={15} required value={confirmedAmount} placeholder="Ej. 15000,50"
+              onChange={e=>{setConfirmedAmount(e.target.value);setConfirmed(false)}}
+              aria-invalid={confirmedAmount !== '' && !amountMatches}
+              aria-describedby={`post-amount-help-${item.id}`} />
+            <p id={`post-amount-help-${item.id}`} className="text-xs text-slate-600 mt-1">
+              Importe reservado: <strong>{COP(item.refund_amount)}</strong>. Copia el valor del comprobante externo, sin separadores de miles.
+            </p>
+            {confirmedAmount !== '' && !amountMatches && <p role="alert" className="text-xs text-red-700 mt-1">
+              El importe no coincide. No registres ni repitas el movimiento; solicita conciliación.
+            </p>}
+          </div>
           <label className="flex items-start gap-2 text-xs font-medium text-amber-900">
             <input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)} required/>
-            He verificado fuera de HJStoreVP que la operación económica existe y que esta referencia es auténtica.
+            He verificado fuera de HJStoreVP que el movimiento existe, la referencia es auténtica y que el importe exacto fue reembolsado en COP.
           </label>
         </>}
         {target && <>
@@ -127,7 +152,7 @@ function CaseDetail({ item, onUpdated }) {
             <textarea id={`post-note-${item.id}`} rows={3} minLength={target === 'refund_record' ? 10 : 5}
               maxLength={500} value={note} required className="input"
               onChange={e=>setNote(e.target.value)} placeholder="Detalle de la decisión tomada"/></div>
-          <button type="submit" disabled={actions.isPending || (target === 'refund_record' && !confirmed)}
+          <button type="submit" disabled={actions.isPending || (target === 'refund_record' && (!confirmed || !amountMatches))}
             className="btn-primary">{actions.isPending ? 'Guardando…' : 'Registrar acción'}</button>
         </>}
       </form>}

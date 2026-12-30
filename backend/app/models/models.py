@@ -487,6 +487,59 @@ class Order(Base, TimestampMixin):
         return f"<Order #{self.order_number} {self.status}>"
 
 
+class WompiPaymentAttempt(Base):
+    """Identidad persistente de una transacción consultada en Wompi.
+
+    Las observaciones son evidencia, no autorización para liberar stock.
+    """
+    __tablename__ = "wompi_payment_attempts"
+    __table_args__ = (
+        UniqueConstraint("environment", "transaction_id", name="uq_wompi_attempt_identity"),
+        Index("ix_wompi_attempt_order", "order_id"),
+        Index("ix_wompi_attempt_review", "needs_review", "last_seen_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    transaction_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    order_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("orders.id", ondelete="RESTRICT"), nullable=True
+    )
+    reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    amount_in_cents: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    currency: Mapped[Optional[str]] = mapped_column(String(3), nullable=True)
+    last_observed_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    needs_review: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class WompiPaymentObservation(Base):
+    """Observación inmutable de estado y resultado local; sin payload ni datos de tarjeta."""
+    __tablename__ = "wompi_payment_observations"
+    __table_args__ = (
+        UniqueConstraint("fingerprint", name="uq_wompi_observation_fingerprint"),
+        Index("ix_wompi_observation_attempt", "attempt_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    attempt_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("wompi_payment_attempts.id", ondelete="RESTRICT"), nullable=False
+    )
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    # Identidad interna del operador que consultó; sin FK para conservar auditoría.
+    actor_user_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    observed_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    observed_amount: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    observed_currency: Mapped[Optional[str]] = mapped_column(String(3), nullable=True)
+    provider_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
+
+
 class OrderItem(Base):
     __tablename__ = "order_items"
 

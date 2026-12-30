@@ -9,7 +9,8 @@ from sqlalchemy import text, update
 from typing import List, Optional
 from datetime import datetime
 from decimal import Decimal
-import random, string
+import secrets
+import string
 
 from app.db.session import get_db
 from app.core.deps import get_current_user, require_seller
@@ -77,7 +78,10 @@ class PhysicalSaleOut(BaseModel):
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def generate_order_number() -> str:
-    suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+    # Non-predictable reference, with a much larger collision space.
+    # The UNIQUE constraint on orders.order_number is still authoritative.
+    alphabet = string.ascii_uppercase + string.digits
+    suffix = "".join(secrets.choice(alphabet) for _ in range(16))
     return f"FIS-{datetime.now().strftime('%Y%m%d')}-{suffix}"
 
 

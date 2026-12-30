@@ -13,6 +13,7 @@ from app.services.wompi import (
 
 @pytest.fixture
 def wompi_sandbox(monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
     monkeypatch.setattr(settings, "WOMPI_ENV", "sandbox")
     monkeypatch.setattr(settings, "WOMPI_ALLOW_LIVE_PAYMENTS", False)
     monkeypatch.setattr(settings, "WOMPI_PUBLIC_KEY", "pub_test_" + "p" * 20)

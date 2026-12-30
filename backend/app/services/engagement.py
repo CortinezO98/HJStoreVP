@@ -4,13 +4,17 @@ No customer messages are sent by this module. Commercial communication
 requires express opt-in and a separate disabled-by-default worker.
 """
 from datetime import datetime, timedelta
+import logging
 from decimal import Decimal, ROUND_FLOOR
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.models.models import (
     CustomerEngagementPreference, SavedCustomerCart, CartRecoveryNotice,
-    LoyaltyLedger, Order, User, UserRole,
+    LoyaltyLedger, Order, PostSaleCase, User, UserRole,
 )
+from app.services.refund_allocation import RefundAllocationError, cumulative_refund_points_delta
+
+logger = logging.getLogger(__name__)
 
 
 def loyalty_balance(db: Session, user_id: int) -> int:
@@ -40,36 +44,49 @@ def award_paid_order(db: Session, order: Order) -> bool:
 
 
 def reverse_refunded_items(db: Session, case) -> bool:
-    """Revertir puntos correspondientes al reembolso externo documentado.
+    """Revertir puntos sobre la suma de mercancía reembolsada.
 
-    El costo de envío no gana ni pierde puntos. Limita el ajuste a lo
-    realmente ganado en la orden para no crear saldo negativo.
+    El llamador debe tener bloqueado el pedido y haber hecho flush del caso.
+    Lecturas actuales bajo bloqueo: no usar el snapshot previo de autenticación.
+    No se modifican eventos históricos ni se otorgan puntos compensatorios.
     """
     if case.refund_status != "externally_recorded" or not case.refund_amount:
         return False
     key = f"loyalty:case:{case.id}:refund"
-    if db.query(LoyaltyLedger.id).filter_by(event_key=key).first():
-        return False
-    earned = db.query(func.coalesce(func.sum(LoyaltyLedger.points_delta), 0)).filter(
+    ledger = db.query(LoyaltyLedger).filter(
         LoyaltyLedger.order_id == case.order_id,
-        LoyaltyLedger.event_type == "earned",
-    ).scalar() or 0
-    reversed_points = db.query(func.coalesce(func.sum(LoyaltyLedger.points_delta), 0)).filter(
-        LoyaltyLedger.order_id == case.order_id,
-        LoyaltyLedger.event_type == "refund_adjustment",
-    ).scalar() or 0
-    available = max(0, int(earned) + int(reversed_points))
-    if available == 0:
+        LoyaltyLedger.user_id == case.customer_id,
+        LoyaltyLedger.event_type.in_(["earned", "refund_adjustment"]),
+    ).order_by(LoyaltyLedger.id).populate_existing().with_for_update().all()
+    if any(row.event_key == key for row in ledger):
         return False
-    refund_points = int((Decimal(case.refund_amount) / Decimal("1000")).to_integral_value(rounding=ROUND_FLOOR))
-    delta = -min(available, refund_points)
+    earned = sum(row.points_delta for row in ledger if row.event_type == "earned")
+    reversed_points = sum(
+        row.points_delta for row in ledger if row.event_type == "refund_adjustment"
+    )
+    if not earned:
+        return False
+    refunds = db.query(PostSaleCase).filter(
+        PostSaleCase.order_id == case.order_id,
+        PostSaleCase.customer_id == case.customer_id,
+        PostSaleCase.kind == "return",
+        PostSaleCase.refund_status == "externally_recorded",
+    ).order_by(PostSaleCase.id).populate_existing().with_for_update().all()
+    try:
+        delta = cumulative_refund_points_delta(
+            earned, reversed_points, (row.refund_amount for row in refunds)
+        )
+    except RefundAllocationError:
+        # Una anomalía histórica de puntos no debe ocultar un movimiento
+        # monetario documentado. No sumar ni restar puntos a ciegas.
+        logger.warning("Fidelizacion no conciliable para pedido %s", case.order_id)
+        return False
     if delta:
         db.add(LoyaltyLedger(
             user_id=case.customer_id, order_id=case.order_id,
             event_key=key, event_type="refund_adjustment", points_delta=delta,
         ))
     return bool(delta)
-
 
 def queue_cart_reminder(db: Session, cart: SavedCustomerCart, user: User) -> bool:
     preference = db.get(CustomerEngagementPreference, user.id)

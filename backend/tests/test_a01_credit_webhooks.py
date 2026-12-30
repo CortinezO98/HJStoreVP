@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 import pytest
 import httpx
+from redis.exceptions import RedisError
 from app.api.v1.endpoints import payments
 from app.core.config import settings
 from app.services import credito
@@ -13,8 +14,8 @@ from tests.test_main import client, setup_db, auth_headers, TestingSession, Test
     ("addi", "applicationId", "totalAmount", "PAID"),
     ("sistecreditos", "transactionId", "amount", "DISBURSED"),
 ])
-@pytest.mark.parametrize("scenario", ["valid", "amount", "currency", "reference", "id", "status", "unavailable", "active", "failed", "signature"])
-def test_credit_webhook(client, auth_headers, monkeypatch, provider, id_field, amount_field, final, scenario):
+@pytest.mark.parametrize("scenario", ["valid", "amount", "currency", "reference", "id", "status", "unavailable", "active", "failed", "signature", "quota", "redis_down"])
+def test_credit_webhook(client, auth_headers, monkeypatch, provider, id_field, amount_field, final, scenario, payment_limit_redis):
     product_id, _ = StockFixture.create_stock(qty=5)
     created = client.post("/api/v1/orders/web", json=StockFixture.payload(product_id, qty=1),
                           headers={**auth_headers, "Idempotency-Key": uuid4().hex})
@@ -47,6 +48,14 @@ def test_credit_webhook(client, auth_headers, monkeypatch, provider, id_field, a
         expected = 503
     if scenario == "signature":
         expected = 401
+    if scenario == "quota":
+        expected = 429
+        monkeypatch.setattr(payment_limit_redis, "eval", lambda *_: 0)
+    if scenario == "redis_down":
+        expected = 503
+        def offline(*args):
+            raise RedisError("offline")
+        monkeypatch.setattr(payment_limit_redis, "eval", offline)
     fetch = AsyncMock(return_value=tx)
     if scenario == "unavailable":
         fetch.side_effect = httpx.ConnectError("simulado")
@@ -55,8 +64,12 @@ def test_credit_webhook(client, auth_headers, monkeypatch, provider, id_field, a
     monkeypatch.setattr(payments, "get_addi_application" if provider == "addi" else "get_sistecreditos_transaction", fetch)
     response = client.post(f"/api/v1/payments/webhook/{provider}", json=event)
     assert response.status_code == expected, response.text
-    if scenario == "signature":
+    if scenario in ("signature", "quota", "redis_down"):
         fetch.assert_not_awaited()
+    if scenario == "signature":
+        assert payment_limit_redis.evaluations == 0
+    if scenario in ("quota", "redis_down"):
+        assert response.headers["Retry-After"] == "60"
     if scenario in ("valid", "failed"):
         replay = client.post(f"/api/v1/payments/webhook/{provider}", json=event)
         assert replay.status_code == 200, replay.text

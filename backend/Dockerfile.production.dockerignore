@@ -36,7 +36,8 @@ htmlcov/
 .ruff_cache/
 
 # Semillas, datos sintéticos y depuración (solo desarrollo)
-e2e_seed.py
+e2e_*.py
+**/e2e_*.py
 seed*.py
 **/seed*.py
 debug*.py
@@ -65,3 +66,6 @@ node_modules/
 .github/
 .vscode/
 .idea/
+
+# PROD-FINAL-03.B R5: allow only the verified backport helper
+!scripts/pillow_backport.py

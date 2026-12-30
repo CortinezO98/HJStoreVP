@@ -14,9 +14,10 @@ from app.core.deps import require_admin
 from app.db.session import get_db
 from app.models.models import (
     Order, OrderChannel, OrderStatus, OrderStockReservation, Shipment,
-    CustomerNotification,
+    CustomerNotification, WompiPaymentAttempt, WompiPaymentObservation,
 )
 from app.services.wompi import get_transaction as get_wompi_transaction, wompi_enabled
+from app.services.payment_limits import reserve_payment_quota
 
 router = APIRouter(prefix="/commerce-operations", tags=["Operación comercial"])
 
@@ -239,11 +240,74 @@ def payment_integrity(
     }
 
 
+@router.get("/wompi-attempts")
+def list_wompi_attempts(
+    order_id: int | None = Query(None, ge=1),
+    needs_review: bool | None = Query(None),
+    environment: str | None = Query(None, pattern="^(sandbox|production)$"),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """Evidencia interna de solo lectura; no confirma ni reembolsa transacciones."""
+    query = db.query(WompiPaymentAttempt)
+    if order_id is not None:
+        query = query.filter(WompiPaymentAttempt.order_id == order_id)
+    if needs_review is not None:
+        query = query.filter(WompiPaymentAttempt.needs_review == needs_review)
+    if environment is not None:
+        query = query.filter(WompiPaymentAttempt.environment == environment)
+    total = query.count()
+    rows = query.order_by(
+        WompiPaymentAttempt.last_seen_at.desc(), WompiPaymentAttempt.id.desc()
+    ).offset((page - 1) * per_page).limit(per_page).all()
+    return {
+        "total": total, "page": page, "per_page": per_page,
+        "items": [{
+            "id": a.id, "order_id": a.order_id, "reference": a.reference,
+            "environment": a.environment, "transaction_id": a.transaction_id,
+            "amount_in_cents": a.amount_in_cents, "currency": a.currency,
+            "last_observed_status": a.last_observed_status, "last_outcome": a.last_outcome,
+            "needs_review": a.needs_review,
+            "first_seen_at": a.first_seen_at.isoformat(),
+            "last_seen_at": a.last_seen_at.isoformat(),
+        } for a in rows],
+    }
+
+
+@router.get("/wompi-attempts/{attempt_id}/observations")
+def list_wompi_observations(
+    attempt_id: int,
+    page: int = Query(1, ge=1),
+    per_page: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    if db.get(WompiPaymentAttempt, attempt_id) is None:
+        raise HTTPException(404, "Intento no encontrado")
+    query = db.query(WompiPaymentObservation).filter_by(attempt_id=attempt_id)
+    rows = query.order_by(WompiPaymentObservation.id.desc()).offset(
+        (page - 1) * per_page
+    ).limit(per_page).all()
+    return {
+        "total": query.count(), "page": page, "per_page": per_page,
+        "items": [{
+            "id": a.id, "source": a.source,
+            "actor_user_id": a.actor_user_id,
+            "reference": a.observed_reference, "amount_in_cents": a.observed_amount,
+            "currency": a.observed_currency, "provider_status": a.provider_status,
+            "outcome": a.outcome, "reason_code": a.reason_code,
+            "observed_at": a.observed_at.isoformat(),
+        } for a in rows],
+    }
+
+
 @router.get("/wompi-verify/{order_id}")
 async def verify_wompi_order_read_only(
     order_id: int,
     db: Session = Depends(get_db),
-    _=Depends(require_admin),
+    current_user=Depends(require_admin),
 ):
     """Consulta Wompi sin cambiar el estado ni la reserva del pedido.
 
@@ -263,6 +327,8 @@ async def verify_wompi_order_read_only(
     if not wompi_enabled():
         raise HTTPException(status_code=503, detail="Wompi no está configurado")
 
+    # Mismo presupuesto que conciliación admin: no se puede eludir por otra ruta.
+    await reserve_payment_quota("wompi", "admin", current_user.id)
     try:
         tx = await get_wompi_transaction(str(order.payment_ref))
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
@@ -288,13 +354,14 @@ async def verify_wompi_order_read_only(
     )
     status_conflict = (
         (provider_status == "APPROVED" and not locally_paid) or
-        (provider_status in ("DECLINED", "ERROR", "VOIDED") and
-         order.status != OrderStatus.CANCELLED)
+        (provider_status in ("DECLINED", "ERROR", "VOIDED") and locally_paid)
     )
     if not all(checks.values()):
         finding = "identity_mismatch"
     elif status_conflict:
         finding = "status_conflict"
+    elif provider_status in ("DECLINED", "ERROR", "VOIDED") and order.status == OrderStatus.PENDING:
+        finding = "retry_possible"
     elif provider_status in ("APPROVED", "DECLINED", "ERROR", "VOIDED"):
         finding = "consistent"
     else:
@@ -393,6 +460,12 @@ def payment_recovery_queue(
             next_action = (
                 "Consultar la transacción por número de pedido y evidencia en "
                 "el portal del proveedor. No asumir que el pago fue rechazado."
+            )
+        if kind == "stale_pending" and order.payment_method == "wompi":
+            next_action = (
+                "Revisar todos los intentos por referencia en Wompi. Consultar "
+                "el registro de intentos y solicitar conciliación individual a "
+                "un superadministrador. No liberar reservas por intentos fallidos."
             )
         items.append({
             "order_id": order.id,

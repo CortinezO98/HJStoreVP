@@ -245,7 +245,9 @@ def test_paid_dispatch_return_and_external_refund_tracking(
         f"/api/v1/post-sale/{case_id}/record-refund",
         json={"external_reference": "E32-EXTERNAL-REF",
               "confirmation_note": "No se consultó proveedor externo",
-              "explicitly_verified_externally": False},
+              "explicitly_verified_externally": False,
+              "confirmed_amount": requested.json()["refund_amount"],
+              "confirmed_currency": "COP"},
         headers=auth_headers,
     )
     assert not_verified.status_code == 422
@@ -253,7 +255,9 @@ def test_paid_dispatch_return_and_external_refund_tracking(
         f"/api/v1/post-sale/{case_id}/record-refund",
         json={"external_reference": "E32-EXTERNAL-REF",
               "confirmation_note": "Confirmación externa simulada SOLO en test",
-              "explicitly_verified_externally": True},
+              "explicitly_verified_externally": True,
+              "confirmed_amount": requested.json()["refund_amount"],
+              "confirmed_currency": "COP"},
         headers=auth_headers,
     )
     assert recorded.status_code == 200, recorded.text
@@ -262,7 +266,9 @@ def test_paid_dispatch_return_and_external_refund_tracking(
         f"/api/v1/post-sale/{case_id}/record-refund",
         json={"external_reference": "E32-EXTERNAL-REF",
               "confirmation_note": "Segundo registro prohibido",
-              "explicitly_verified_externally": True},
+              "explicitly_verified_externally": True,
+              "confirmed_amount": requested.json()["refund_amount"],
+              "confirmed_currency": "COP"},
         headers=auth_headers,
     ).status_code == 409
 

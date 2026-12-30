@@ -31,7 +31,17 @@ x-backend-env: &backend-env
 
 services:
   db:
-    image: mariadb:10.11
+    build:
+      context: ./docker/production/mariadb
+      dockerfile: Dockerfile
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /run/mysqld:rw,nosuid,nodev,uid=101,gid=102,mode=0700,size=16m
+      - /tmp:rw,nosuid,nodev,mode=1777,size=128m
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: "${PROD_DB_ROOT_PASSWORD:?Configurar PROD_DB_ROOT_PASSWORD}"
@@ -39,7 +49,7 @@ services:
       MYSQL_USER: hjstore_app
       MYSQL_PASSWORD: "${PROD_DB_PASSWORD:?Configurar PROD_DB_PASSWORD}"
     volumes:
-      - prod_db_data:/var/lib/mysql
+      - prod_db_v118_data:/var/lib/mysql
     networks: [internal]
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
@@ -49,7 +59,9 @@ services:
     # No publish ports.
 
   redis:
-    image: redis:7-alpine
+    build:
+      context: ./docker/production/redis
+      dockerfile: Dockerfile
     restart: unless-stopped
     command: ["redis-server", "--save", "60", "1", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
     volumes:
@@ -86,7 +98,9 @@ services:
 
   # Candidato de proxy interno; TLS público requiere configuración aprobada.
   api-edge:
-    image: nginxinc/nginx-unprivileged:stable-alpine
+    build:
+      context: ./docker/production/nginx
+      dockerfile: Dockerfile
     restart: unless-stopped
     volumes:
       - ./infra/nginx/api-edge.conf:/etc/nginx/conf.d/default.conf:ro
@@ -148,6 +162,6 @@ networks:
         - subnet: 172.30.83.0/24
 
 volumes:
-  prod_db_data: {}
+  prod_db_v118_data: {}
   prod_redis_data: {}
   prod_uploads: {}

@@ -25,6 +25,9 @@ FORMATS = {
     "WEBP": ("webp", "WEBP", "image/webp"),
     "GIF": ("gif", "GIF", "image/gif"),
 }
+# Limitar los decodificadores durante la identificación, no solo después.
+# TIFF y otros formatos ajenos al catálogo nunca se prueban como entrada.
+CATALOG_IMAGE_FORMATS = tuple(FORMATS)
 
 
 class ImageOut(BaseModel):
@@ -64,13 +67,13 @@ def normalize_image(content: bytes) -> tuple[bytes, str]:
     if not content or len(content) > MAX_SIZE_BYTES:
         raise HTTPException(status_code=413, detail="Archivo vacío o superior al límite permitido")
     try:
-        with Image.open(io.BytesIO(content)) as inspection:
+        with Image.open(io.BytesIO(content), formats=CATALOG_IMAGE_FORMATS) as inspection:
             if inspection.format not in FORMATS:
                 raise HTTPException(status_code=415, detail="Formato de imagen no permitido")
             if inspection.width * inspection.height > MAX_IMAGE_PIXELS:
                 raise HTTPException(status_code=413, detail="Resolución de imagen demasiado alta")
             inspection.verify()
-        with Image.open(io.BytesIO(content)) as original:
+        with Image.open(io.BytesIO(content), formats=CATALOG_IMAGE_FORMATS) as original:
             original.seek(0)
             corrected = ImageOps.exif_transpose(original)
             # 2400 px protege detalle en pantallas HiDPI sin enviar enormes originales.
@@ -102,7 +105,7 @@ def normalize_image(content: bytes) -> tuple[bytes, str]:
                 raise HTTPException(status_code=413, detail="Imagen optimizada supera el límite")
             # Decodificar la salida antes de escribir al volumen, para no
             # almacenar imágenes WEBP dañadas aunque el encoder no lance error.
-            with Image.open(io.BytesIO(normalized)) as verified:
+            with Image.open(io.BytesIO(normalized), formats=("WEBP",)) as verified:
                 if verified.format != "WEBP" or verified.width < 1 or verified.height < 1:
                     raise HTTPException(status_code=422, detail="La imagen optimizada no es válida")
                 verified.verify()

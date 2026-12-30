@@ -15,7 +15,6 @@ from app.core.deps import require_admin
 from app.db.session import get_db
 
 router = APIRouter(prefix="/financial-reports", tags=["Reportes comerciales"])
-PAID = "o.paid_at IS NOT NULL AND LOWER(o.status) IN ('paid','preparing','shipped','delivered','refunded')"
 NOTE = (
     "Ingresos cobrados brutos según paid_at. No descuenta reembolsos, impuestos ni "
     "comisiones; por producto/categoría se usan importes de líneas antes de "
@@ -28,21 +27,13 @@ def _filters(date_from, date_to, location_id, category_id):
         raise HTTPException(422, "La fecha final es anterior a la inicial")
     if date_from and date_to and (date_to - date_from).days > 730:
         raise HTTPException(422, "Rango máximo de 730 días; omite las fechas para el histórico completo")
-    conditions = [PAID]
-    params = {}
-    if date_from:
-        conditions.append("o.paid_at >= :start_at")
-        params["start_at"] = datetime.combine(date_from, time.min)
-    if date_to:
-        conditions.append("o.paid_at < :end_at")
-        params["end_at"] = datetime.combine(date_to + timedelta(days=1), time.min)
-    if location_id is not None:
-        conditions.append("o.location_id = :location_id")
-        params["location_id"] = location_id
-    if category_id is not None:
-        conditions.append("p.category_id = :category_id")
-        params["category_id"] = category_id
-    return conditions, params
+    # Always bind the date and scope filters. NULL explicitly means no filter.
+    return {
+        "start_at": datetime.combine(date_from, time.min) if date_from else None,
+        "end_at": datetime.combine(date_to + timedelta(days=1), time.min) if date_to else None,
+        "location_id": location_id,
+        "category_id": category_id,
+    }
 
 
 def _query(db, sql, params):
@@ -50,58 +41,100 @@ def _query(db, sql, params):
 
 
 def _aggregate(db, date_from, date_to, location_id, category_id):
-    where, params = _filters(date_from, date_to, location_id, category_id)
-    line_join = """JOIN order_items oi ON oi.order_id = o.id
-                   LEFT JOIN products p ON p.id = oi.product_id"""
-    order_where = [c for c in where if "p.category_id" not in c]
-    # Al filtrar categoría, las sumas por pedidos se convierten en sumas de
-    # líneas para evitar incluir productos de otras categorías.
+    params = _filters(date_from, date_to, location_id, category_id)
+    # The order-only statement must not join lines or duplicate order totals.
     if category_id is None:
-        raw = _query(db, f"""
+        raw = _query(db, """
             SELECT LOWER(o.channel) channel, COUNT(*) orders_count,
                    COALESCE(SUM(o.total_amount),0) revenue,
                    COALESCE(SUM(o.total_cost),0) cost
-            FROM orders o WHERE {' AND '.join(order_where)}
+            FROM orders o
+            WHERE o.paid_at IS NOT NULL
+              AND LOWER(o.status) IN ('paid','preparing','shipped','delivered','refunded')
+              AND (:start_at IS NULL OR o.paid_at >= :start_at)
+              AND (:end_at IS NULL OR o.paid_at < :end_at)
+              AND (:location_id IS NULL OR o.location_id = :location_id)
             GROUP BY LOWER(o.channel)
-        """, params).all()
+        """, {k: v for k, v in params.items() if k != "category_id"}).all()
     else:
-        raw = _query(db, f"""
+        raw = _query(db, """
             SELECT LOWER(o.channel) channel, COUNT(DISTINCT o.id) orders_count,
                    COALESCE(SUM(oi.qty * oi.unit_price),0) revenue,
                    COALESCE(SUM(oi.qty * oi.cost_price),0) cost
-            FROM orders o {line_join}
-            WHERE {' AND '.join(where)}
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            LEFT JOIN products p ON p.id = oi.product_id
+            WHERE o.paid_at IS NOT NULL
+              AND LOWER(o.status) IN ('paid','preparing','shipped','delivered','refunded')
+              AND (:start_at IS NULL OR o.paid_at >= :start_at)
+              AND (:end_at IS NULL OR o.paid_at < :end_at)
+              AND (:location_id IS NULL OR o.location_id = :location_id)
+              AND p.category_id = :category_id
             GROUP BY LOWER(o.channel)
         """, params).all()
     channels = [{"channel": r["channel"], "orders": int(r["orders_count"]),
                  "revenue": float(r["revenue"]), "cost": float(r["cost"]),
                  "profit": float(r["revenue"] - r["cost"])} for r in raw]
     details = []
-    for kind, group, order in (
-        ("categories", "p.category_id, c.name", "revenue DESC"),
-        ("products", "oi.product_id, oi.product_name, oi.product_sku", "revenue DESC"),
-        ("locations", "o.location_id, l.name, LOWER(o.channel)", "revenue DESC"),
-    ):
-        if kind == "categories":
-            fields = "p.category_id category_id, COALESCE(c.name, 'Sin categoría') category"
-            joins = " LEFT JOIN categories c ON c.id = p.category_id"
-        elif kind == "products":
-            fields = "oi.product_id product_id, oi.product_name product_name, oi.product_sku sku"
-            joins = ""
-        else:
-            fields = "o.location_id location_id, COALESCE(l.name, 'Tienda Web') location_name, LOWER(o.channel) channel"
-            joins = " LEFT JOIN locations l ON l.id = o.location_id"
-        rows = _query(db, f"""
-            SELECT {fields}, COUNT(DISTINCT o.id) orders_count,
-                   SUM(oi.qty) units,
+    for kind, query in (
+        ("categories", """
+            SELECT p.category_id category_id, COALESCE(c.name, 'Sin categoría') category,
+                   COUNT(DISTINCT o.id) orders_count, SUM(oi.qty) units,
                    COALESCE(SUM(oi.qty * oi.unit_price),0) revenue,
                    COALESCE(SUM(oi.qty * oi.cost_price),0) cost,
                    COALESCE(SUM(oi.qty * (oi.unit_price - oi.cost_price)),0) profit
-            FROM orders o {line_join} {joins}
-            WHERE {' AND '.join(where)}
-            GROUP BY {group}
-            ORDER BY {order}
-        """, params).all()
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            LEFT JOIN products p ON p.id = oi.product_id
+            LEFT JOIN categories c ON c.id = p.category_id
+            WHERE o.paid_at IS NOT NULL
+              AND LOWER(o.status) IN ('paid','preparing','shipped','delivered','refunded')
+              AND (:start_at IS NULL OR o.paid_at >= :start_at)
+              AND (:end_at IS NULL OR o.paid_at < :end_at)
+              AND (:location_id IS NULL OR o.location_id = :location_id)
+              AND (:category_id IS NULL OR p.category_id = :category_id)
+            GROUP BY p.category_id, c.name
+            ORDER BY revenue DESC
+        """),
+        ("products", """
+            SELECT oi.product_id product_id, oi.product_name product_name, oi.product_sku sku,
+                   COUNT(DISTINCT o.id) orders_count, SUM(oi.qty) units,
+                   COALESCE(SUM(oi.qty * oi.unit_price),0) revenue,
+                   COALESCE(SUM(oi.qty * oi.cost_price),0) cost,
+                   COALESCE(SUM(oi.qty * (oi.unit_price - oi.cost_price)),0) profit
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            LEFT JOIN products p ON p.id = oi.product_id
+            WHERE o.paid_at IS NOT NULL
+              AND LOWER(o.status) IN ('paid','preparing','shipped','delivered','refunded')
+              AND (:start_at IS NULL OR o.paid_at >= :start_at)
+              AND (:end_at IS NULL OR o.paid_at < :end_at)
+              AND (:location_id IS NULL OR o.location_id = :location_id)
+              AND (:category_id IS NULL OR p.category_id = :category_id)
+            GROUP BY oi.product_id, oi.product_name, oi.product_sku
+            ORDER BY revenue DESC
+        """),
+        ("locations", """
+            SELECT o.location_id location_id, COALESCE(l.name, 'Tienda Web') location_name, LOWER(o.channel) channel,
+                   COUNT(DISTINCT o.id) orders_count, SUM(oi.qty) units,
+                   COALESCE(SUM(oi.qty * oi.unit_price),0) revenue,
+                   COALESCE(SUM(oi.qty * oi.cost_price),0) cost,
+                   COALESCE(SUM(oi.qty * (oi.unit_price - oi.cost_price)),0) profit
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            LEFT JOIN products p ON p.id = oi.product_id
+            LEFT JOIN locations l ON l.id = o.location_id
+            WHERE o.paid_at IS NOT NULL
+              AND LOWER(o.status) IN ('paid','preparing','shipped','delivered','refunded')
+              AND (:start_at IS NULL OR o.paid_at >= :start_at)
+              AND (:end_at IS NULL OR o.paid_at < :end_at)
+              AND (:location_id IS NULL OR o.location_id = :location_id)
+              AND (:category_id IS NULL OR p.category_id = :category_id)
+            GROUP BY o.location_id, l.name, LOWER(o.channel)
+            ORDER BY revenue DESC
+        """),
+    ):
+        rows = _query(db, query, params).all()
         details.append((kind, [
             {**dict(r), "orders_count": int(r["orders_count"]),
              "units": int(r["units"] or 0),
@@ -122,15 +155,31 @@ def _aggregate(db, date_from, date_to, location_id, category_id):
         ("mes_anterior", last_month, this_month),
         ("mismo_mes_ano_anterior", last_year, next_last_year),
     ):
-        comp_conditions, comp_params = _filters(start, end - timedelta(days=1), location_id, category_id)
-        query = f"""
-            SELECT COALESCE(SUM(oi.qty * oi.unit_price),0) revenue
-            FROM orders o {line_join}
-            WHERE {' AND '.join(comp_conditions)}
-        """ if category_id is not None else f"""
-            SELECT COALESCE(SUM(o.total_amount),0) revenue
-            FROM orders o WHERE {' AND '.join(c for c in comp_conditions if 'p.category_id' not in c)}
-        """
+        comp_params = _filters(start, end - timedelta(days=1), location_id, category_id)
+        if category_id is not None:
+            query = """
+                SELECT COALESCE(SUM(oi.qty * oi.unit_price),0) revenue
+                FROM orders o
+                JOIN order_items oi ON oi.order_id = o.id
+                LEFT JOIN products p ON p.id = oi.product_id
+                WHERE o.paid_at IS NOT NULL
+                  AND LOWER(o.status) IN ('paid','preparing','shipped','delivered','refunded')
+                  AND (:start_at IS NULL OR o.paid_at >= :start_at)
+                  AND (:end_at IS NULL OR o.paid_at < :end_at)
+                  AND (:location_id IS NULL OR o.location_id = :location_id)
+                  AND p.category_id = :category_id
+            """
+        else:
+            query = """
+                SELECT COALESCE(SUM(o.total_amount),0) revenue
+                FROM orders o
+                WHERE o.paid_at IS NOT NULL
+                  AND LOWER(o.status) IN ('paid','preparing','shipped','delivered','refunded')
+                  AND (:start_at IS NULL OR o.paid_at >= :start_at)
+                  AND (:end_at IS NULL OR o.paid_at < :end_at)
+                  AND (:location_id IS NULL OR o.location_id = :location_id)
+            """
+            comp_params.pop("category_id")
         value = _query(db, query, comp_params).first()["revenue"]
         comparisons.append({"period": name, "revenue": float(value or 0)})
     current, previous, prior_year = [v["revenue"] for v in comparisons]
@@ -219,15 +268,21 @@ def export_excel(
     _sheet(wb, "Comparativos", ["Periodo", "Ingresos COP"], [
         (x["period"], x["revenue"]) for x in report["comparison"]["periods"]
     ])
-    where, params = _filters(date_from, date_to, location_id, category_id)
-    join = "JOIN order_items oi ON oi.order_id = o.id LEFT JOIN products p ON p.id = oi.product_id"
-    rows = _query(db, f"""
+    params = _filters(date_from, date_to, location_id, category_id)
+    rows = _query(db, """
         SELECT o.order_number, o.paid_at, LOWER(o.channel) channel,
                o.location_id, LOWER(o.status) status,
                oi.product_name, oi.product_sku, oi.qty,
                oi.unit_price, oi.cost_price
-        FROM orders o {join}
-        WHERE {' AND '.join(where)}
+        FROM orders o
+        JOIN order_items oi ON oi.order_id = o.id
+        LEFT JOIN products p ON p.id = oi.product_id
+        WHERE o.paid_at IS NOT NULL
+          AND LOWER(o.status) IN ('paid','preparing','shipped','delivered','refunded')
+          AND (:start_at IS NULL OR o.paid_at >= :start_at)
+          AND (:end_at IS NULL OR o.paid_at < :end_at)
+          AND (:location_id IS NULL OR o.location_id = :location_id)
+          AND (:category_id IS NULL OR p.category_id = :category_id)
         ORDER BY o.paid_at DESC, o.id DESC, oi.id DESC
     """, params)
     ws = wb.create_sheet("Detalle ventas 1")

@@ -10,6 +10,8 @@ import sys
 import tempfile
 import warnings
 
+import pytest
+
 if "app.db.session" in sys.modules or "app.core.config" in sys.modules:
     raise RuntimeError("Los módulos de aplicación se cargaron antes del aislamiento pytest.")
 
@@ -29,6 +31,19 @@ os.environ["ENVIRONMENT"] = "test"
 os.environ["ADMIN_MFA_REQUIRED"] = "false"
 os.environ["ALLOW_DEMO_PAYMENTS"] = "false"
 os.environ["UPLOAD_DIR"] = os.path.join(_directory.name, "uploads")
+
+
+@pytest.fixture(autouse=True)
+def payment_limit_redis(monkeypatch):
+    # Solo el cliente Redis de cuotas de pagos; otros controles mantienen
+    # sus fixtures. No se permite conexión Redis real durante pytest.
+    from app.services import payment_limits
+    from tests.payment_limit_fake import FakePaymentRedis
+
+    fake = FakePaymentRedis()
+    monkeypatch.setattr(payment_limits, "_client", lambda: fake)
+    return fake
+
 
 def pytest_sessionstart(session):
     from app.db.session import engine

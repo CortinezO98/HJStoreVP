@@ -2,10 +2,12 @@
 
 No se envía SMTP real. Las pruebas integrales son la última etapa.
 """
+from decimal import Decimal
+
 from app.core.config import settings
 from app.models.models import (
     CartRecoveryNotice, LoyaltyLedger, SavedCustomerCart,
-    CustomerEngagementPreference,
+    CustomerEngagementPreference, Product,
 )
 from app.services.cart_recovery_worker import enabled
 from tests.test_main import (
@@ -129,3 +131,67 @@ def test_admin_cannot_access_customer_cart_and_mailer_disabled(client, auth_head
     overview = client.get("/api/v1/engagement/admin/overview", headers=auth_headers)
     assert overview.status_code == 200
     assert overview.json()["recovery_sent"] == 0
+
+
+
+def test_partial_external_refunds_reverse_loyalty_cumulatively(client, auth_headers):
+    customer = create_customer(client, "partial.loyalty@example.com")
+    pid, _ = TestWebOrderStockReservations.create_stock()
+    db = TestingSession()
+    try:
+        product = db.get(Product, pid)
+        product.cost_price = Decimal("400")
+        product.sale_price = Decimal("600")
+        product.margin_pct = Decimal("50")
+        db.commit()
+    finally:
+        db.close()
+    created = client.post(
+        "/api/v1/orders/web", json=TestWebOrderStockReservations.payload(pid, qty=2),
+        headers=customer,
+    )
+    assert created.status_code == 201, created.text
+    order = created.json()
+    paid = client.post("/api/v1/payments/confirm-demo", json={
+        "order_number": order["order_number"], "method": "wompi",
+    }, headers=customer)
+    assert paid.status_code == 200, paid.text
+    assert client.get("/api/v1/engagement/loyalty", headers=customer).json()["points"] == 1
+    for index, expected_points in enumerate((1, 0)):
+        created_case = client.post("/api/v1/post-sale", json={
+            "order_id": order["id"], "kind": "return",
+            "order_item_id": order["items"][0]["id"], "qty": 1,
+            "reason": "Prueba de puntos",
+            "description": "Devolucion parcial de una unidad",
+        }, headers=customer)
+        assert created_case.status_code == 201, created_case.text
+        path = f"/api/v1/post-sale/{created_case.json()['id']}"
+        assert client.post(path + "/review", json={
+            "status": "approved", "note": "Aceptacion de prueba",
+        }, headers=auth_headers).status_code == 200
+        assert client.post(path + "/receive", json={
+            "condition": "damaged", "note": "Recepcion sintetica",
+        }, headers=auth_headers).status_code == 200
+        requested = client.post(path + "/request-refund", json={
+            "note": "Reserva monetaria de prueba",
+        }, headers=auth_headers)
+        assert requested.status_code == 200, requested.text
+        assert requested.json()["refund_amount"] == "600.00"
+        payload = {
+            "external_reference": f"LOYALTY-TEST-{index}",
+            "confirmation_note": "Movimiento externo simulado en prueba",
+            "explicitly_verified_externally": True,
+            "confirmed_amount": "600.00", "confirmed_currency": "COP",
+        }
+        recorded = client.post(path + "/record-refund", json=payload, headers=auth_headers)
+        assert recorded.status_code == 200, recorded.text
+        assert client.post(path + "/record-refund", json=payload,
+                           headers=auth_headers).status_code == 409
+        assert client.get("/api/v1/engagement/loyalty",
+                          headers=customer).json()["points"] == expected_points
+    db = TestingSession()
+    try:
+        rows = db.query(LoyaltyLedger).filter_by(order_id=order["id"]).all()
+        assert sorted(row.points_delta for row in rows) == [-1, 1]
+    finally:
+        db.close()

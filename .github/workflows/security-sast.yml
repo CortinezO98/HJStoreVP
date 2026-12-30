@@ -1,0 +1,31 @@
+name: Seguridad - SAST
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'fix/prod-readiness-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sast:
+    name: Bandit - control SAST
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Preparar escaner aislado
+        run: |
+          python3 -m venv "$RUNNER_TEMP/hj-sast-tool"
+          "$RUNNER_TEMP/hj-sast-tool/bin/python" -m pip install --disable-pip-version-check pip==26.2
+          "$RUNNER_TEMP/hj-sast-tool/bin/python" -m pip install --disable-pip-version-check bandit==1.9.4
+          "$RUNNER_TEMP/hj-sast-tool/bin/python" -m pip check
+      - name: Pruebas del gate
+        run: python3 -B -m unittest discover -s scripts/ci -p test_verify_sast_findings.py -v
+      - name: Analizar y aplicar politica SAST
+        run: '"$RUNNER_TEMP/hj-sast-tool/bin/python" -B scripts/ci/verify_sast_findings.py'

@@ -54,19 +54,13 @@ def top_products(
     _=Depends(require_admin),
 ):
     """Productos más vendidos por ingresos y unidades."""
-    where_clauses = ["o.paid_at IS NOT NULL AND LOWER(o.status) IN ('paid', 'preparing', 'shipped', 'delivered', 'refunded')"]
-    params = {"limit": limit}
+    params = {
+        "limit": limit,
+        "date_from": date_from,
+        "date_to_exclusive": date_to + timedelta(days=1) if date_to else None,
+    }
 
-    if date_from:
-        where_clauses.append("o.paid_at >= :date_from")
-        params["date_from"] = date_from
-    if date_to:
-        where_clauses.append("o.paid_at < :date_to_exclusive")
-        params["date_to_exclusive"] = date_to + timedelta(days=1)
-
-    where = " AND ".join(where_clauses)
-
-    results = db.execute(text(f"""
+    results = db.execute(text("""
         SELECT
             oi.product_id,
             oi.product_name,
@@ -77,7 +71,10 @@ def top_products(
             AVG(oi.margin_pct)                      AS avg_margin
         FROM order_items oi
         JOIN orders o ON o.id = oi.order_id
-        WHERE {where}
+        WHERE o.paid_at IS NOT NULL
+          AND LOWER(o.status) IN ('paid', 'preparing', 'shipped', 'delivered', 'refunded')
+          AND (:date_from IS NULL OR o.paid_at >= :date_from)
+          AND (:date_to_exclusive IS NULL OR o.paid_at < :date_to_exclusive)
         GROUP BY oi.product_id, oi.product_name, oi.product_sku
         ORDER BY total_revenue DESC
         LIMIT :limit
@@ -144,19 +141,12 @@ def sales_by_location(
     _=Depends(require_admin),
 ):
     """Ventas por punto físico y canal web."""
-    where_clauses = ["o.paid_at IS NOT NULL AND LOWER(o.status) IN ('paid', 'preparing', 'shipped', 'delivered', 'refunded')"]
-    params = {}
+    params = {
+        "date_from": date_from,
+        "date_to_exclusive": date_to + timedelta(days=1) if date_to else None,
+    }
 
-    if date_from:
-        where_clauses.append("o.paid_at >= :date_from")
-        params["date_from"] = date_from
-    if date_to:
-        where_clauses.append("o.paid_at < :date_to_exclusive")
-        params["date_to_exclusive"] = date_to + timedelta(days=1)
-
-    where = " AND ".join(where_clauses)
-
-    results = db.execute(text(f"""
+    results = db.execute(text("""
         SELECT
             COALESCE(l.name, 'Tienda Web') AS location_name,
             o.channel,
@@ -166,7 +156,10 @@ def sales_by_location(
             SUM(o.total_amount - COALESCE(o.total_cost, 0)) AS gross_profit
         FROM orders o
         LEFT JOIN locations l ON l.id = o.location_id
-        WHERE {where}
+        WHERE o.paid_at IS NOT NULL
+          AND LOWER(o.status) IN ('paid', 'preparing', 'shipped', 'delivered', 'refunded')
+          AND (:date_from IS NULL OR o.paid_at >= :date_from)
+          AND (:date_to_exclusive IS NULL OR o.paid_at < :date_to_exclusive)
         GROUP BY o.location_id, l.name, o.channel
         ORDER BY total_sales DESC
     """), params).fetchall()
@@ -249,41 +242,44 @@ def accounting_summary(
     if date_from and date_to and (date_to - date_from).days > 730:
         raise HTTPException(status_code=422, detail="El rango máximo es de 730 días")
 
-    conditions = [
-        "o.paid_at IS NOT NULL",
-        "LOWER(o.status) IN ('paid', 'preparing', 'shipped', 'delivered', 'refunded')",
-    ]
-    params = {}
-    if date_from:
-        conditions.append("o.paid_at >= :date_from")
-        params["date_from"] = date_from
-    if date_to:
-        conditions.append("o.paid_at < :date_to_exclusive")
-        params["date_to_exclusive"] = date_to + timedelta(days=1)
-    if location_id:
-        conditions.append("o.location_id = :location_id")
-        params["location_id"] = location_id
+    params = {
+        "date_from": date_from,
+        "date_to_exclusive": date_to + timedelta(days=1) if date_to else None,
+        "location_id": location_id or None,
+    }
 
-    joins = ""
+    # Fixed statements keep order totals (including shipping) separate from
+    # line totals for the selected CURRENT product category.
     if category_id:
-        joins = (" JOIN order_items oi ON oi.order_id = o.id"
-                 " JOIN products p ON p.id = oi.product_id")
-        conditions.append("p.category_id = :category_id")
         params["category_id"] = category_id
-        revenue = "SUM(oi.qty * oi.unit_price)"
-        cost = "SUM(oi.qty * oi.cost_price)"
+        query = text("""
+            SELECT o.channel, COALESCE(SUM(oi.qty * oi.unit_price), 0) AS revenue,
+                   COALESCE(SUM(oi.qty * oi.cost_price), 0) AS cost,
+                   COUNT(DISTINCT o.id) AS orders_count
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            JOIN products p ON p.id = oi.product_id
+            WHERE o.paid_at IS NOT NULL
+              AND LOWER(o.status) IN ('paid', 'preparing', 'shipped', 'delivered', 'refunded')
+              AND (:date_from IS NULL OR o.paid_at >= :date_from)
+              AND (:date_to_exclusive IS NULL OR o.paid_at < :date_to_exclusive)
+              AND (:location_id IS NULL OR o.location_id = :location_id)
+              AND p.category_id = :category_id
+            GROUP BY o.channel
+        """)
     else:
-        revenue = "SUM(o.total_amount)"
-        cost = "SUM(COALESCE(o.total_cost, 0))"
-
-    query = text(f"""
-        SELECT o.channel, COALESCE({revenue}, 0) AS revenue,
-               COALESCE({cost}, 0) AS cost,
-               COUNT(DISTINCT o.id) AS orders_count
-        FROM orders o {joins}
-        WHERE {" AND ".join(conditions)}
-        GROUP BY o.channel
-    """)
+        query = text("""
+            SELECT o.channel, COALESCE(SUM(o.total_amount), 0) AS revenue,
+                   COALESCE(SUM(COALESCE(o.total_cost, 0)), 0) AS cost,
+                   COUNT(DISTINCT o.id) AS orders_count
+            FROM orders o
+            WHERE o.paid_at IS NOT NULL
+              AND LOWER(o.status) IN ('paid', 'preparing', 'shipped', 'delivered', 'refunded')
+              AND (:date_from IS NULL OR o.paid_at >= :date_from)
+              AND (:date_to_exclusive IS NULL OR o.paid_at < :date_to_exclusive)
+              AND (:location_id IS NULL OR o.location_id = :location_id)
+            GROUP BY o.channel
+        """)
     data = {
         "webRevenue": 0.0, "physicalRevenue": 0.0,
         "webCost": 0.0, "physicalCost": 0.0,

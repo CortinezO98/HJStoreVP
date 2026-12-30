@@ -10,8 +10,9 @@ from decimal import Decimal
 from typing import Literal
 
 from fastapi import Request, APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, update
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, require_admin
@@ -24,6 +25,9 @@ from app.models.models import (
 from app.services.stock_reservations import lock_web_order
 from app.services.notifications import enqueue_order_notification
 from app.services.engagement import reverse_refunded_items
+from app.services.refund_allocation import (
+    RefundAllocationError, build_refund_plan, money, validate_refund_ledger,
+)
 
 from app.services.auth_protection import hit_rate_limit
 
@@ -87,13 +91,18 @@ class RefundRequestIn(NonEmptyNote):
 class RecordRefundIn(BaseModel):
     external_reference: str = Field(min_length=5, max_length=180)
     confirmation_note: str = Field(min_length=10, max_length=500)
-    explicitly_verified_externally: bool
+    explicitly_verified_externally: bool = Field(strict=True)
+    # El operador transcribe el importe del movimiento externo, nunca un float.
+    confirmed_amount: str = Field(strict=True, min_length=1, max_length=15,
+                                  pattern=r"^[0-9]{1,12}(?:\.[0-9]{1,2})?$")
+    confirmed_currency: Literal["COP"]
 
     @field_validator("external_reference", "confirmation_note")
     @classmethod
-    def trim(cls, value):
+    def trim(cls, value, info: ValidationInfo):
         value = value.strip()
-        if len(value) < 5:
+        minimum = 10 if info.field_name == "confirmation_note" else 5
+        if len(value) < minimum:
             raise ValueError("Se requiere una referencia o explicación válida")
         return value
 
@@ -185,10 +194,120 @@ def _lock_case_and_order(db: Session, case_id: int) -> tuple[PostSaleCase, Order
     order = lock_web_order(db, pair.order_id)
     case = db.query(PostSaleCase).filter(
         PostSaleCase.id == case_id
-    ).with_for_update().first()
+    ).populate_existing().with_for_update().first()
     if not case or case.order_id != order.id:
         raise HTTPException(status_code=404, detail="Solicitud posventa no encontrada")
     return case, order
+
+
+def _locked_order_items(db: Session, order: Order):
+    # Lectura bloqueante: un snapshot incompatible aborta y se reintenta.
+    return db.query(OrderItem).filter(OrderItem.order_id == order.id).order_by(
+        OrderItem.id
+    ).populate_existing().with_for_update().all()
+
+
+def _refund_plan(db: Session, order: Order):
+    try:
+        return build_refund_plan(order, _locked_order_items(db, order))
+    except RefundAllocationError:
+        raise HTTPException(409, "Importes originales no conciliables; revisión manual") from None
+
+
+def _refund_ledger(db: Session, order: Order, plan):
+    # El padre ya está bloqueado. Leer filas concretas con bloqueo, no SUM
+    # sobre un snapshot obsoleto. Un conflicto reinicia toda la transacción.
+    allocated = db.query(PostSaleCase).filter(
+        PostSaleCase.order_id == order.id,
+        PostSaleCase.refund_status.in_(["pending_external", "externally_recorded"]),
+    ).order_by(PostSaleCase.id).populate_existing().with_for_update().all()
+    try:
+        return validate_refund_ledger(plan, allocated)
+    except RefundAllocationError:
+        raise HTTPException(409, "Cupo histórico de reembolso no conciliable; revisión manual") from None
+
+
+def _require_refundable_order(order: Order) -> None:
+    if order.status not in ELIGIBLE_STATUSES or not order.payment_method or order.paid_at is None:
+        raise HTTPException(409, "Pago del pedido no verificable")
+
+
+# MariaDB >= 11.6.2 enables snapshot isolation by default. A locking read
+# can abort a stale REPEATABLE READ transaction (ER_CHECKREAD, 1020).
+# Never turn isolation off. Restart only the complete, uncommitted write.
+_POST_SALE_CONFLICTS = (1020, 1205, 1213)
+_POST_SALE_MAX_ATTEMPTS = 3
+
+
+def _post_sale_conflict(exc: OperationalError) -> bool:
+    args = getattr(exc.orig, "args", ())
+    return bool(args and args[0] in _POST_SALE_CONFLICTS)
+
+
+def _post_sale_busy() -> HTTPException:
+    return HTTPException(
+        503, "Posventa temporalmente ocupada; consulta el estado antes de repetir la solicitud",
+        headers={"Retry-After": "1"},
+    )
+
+
+def _write_post_sale(db: Session, action, *, actor: User, admin: bool = False,
+                     refund_reference: str | None = None) -> CaseOut:
+    """Retry only known conflicts before commit; action must be DB-only.
+
+    Locks, financial calculations, notifications queued in the DB and audit
+    events are redone together. No external transfer is executed here.
+    The caller applies authentication and rate limiting once per HTTP request.
+    """
+    for attempt in range(_POST_SALE_MAX_ATTEMPTS):
+        try:
+            if attempt:
+                # Rollback expired the session identity map. Do not proceed
+                # on a revoked account or stale administrative role.
+                if not actor.active or actor.deleted:
+                    raise HTTPException(401, "Cuenta no disponible")
+                if admin and actor.role not in (UserRole.ADMIN, UserRole.SUPER_ADMIN):
+                    raise HTTPException(403, "Permiso administrativo requerido")
+            case = action()
+            # Flush all pending DB work while we still know commit has not
+            # been attempted. Never replay after an ambiguous commit result.
+            db.flush()
+        except OperationalError as exc:
+            db.rollback()
+            if not _post_sale_conflict(exc):
+                raise
+            if attempt + 1 == _POST_SALE_MAX_ATTEMPTS:
+                raise _post_sale_busy() from None
+            continue
+        except IntegrityError:
+            db.rollback()
+            if refund_reference is not None and db.query(PostSaleCase.id).filter(
+                PostSaleCase.refund_reference == refund_reference,
+            ).first():
+                raise HTTPException(409, "Referencia de reembolso ya registrada") from None
+            raise
+        except HTTPException:
+            db.rollback()
+            raise
+        # Commit, refresh and serialization must never be inside the retry
+        # block. A response failure must not replay a committed mutation.
+        try:
+            db.commit()
+        except OperationalError as exc:
+            db.rollback()
+            if _post_sale_conflict(exc):
+                raise _post_sale_busy() from None
+            raise
+        except IntegrityError:
+            db.rollback()
+            if refund_reference is not None and db.query(PostSaleCase.id).filter(
+                PostSaleCase.refund_reference == refund_reference,
+            ).first():
+                raise HTTPException(409, "Referencia de reembolso ya registrada") from None
+            raise
+        db.refresh(case)
+        return _serialize(db, case)
+    raise AssertionError("Unreachable")
 
 
 @router.post("", response_model=CaseOut, status_code=201)
@@ -199,6 +318,10 @@ def create_case(
     user: User = Depends(get_current_user),
 ):
     hit_rate_limit(request, "post-sale", 10, 86400, identity=user.id)
+    return _write_post_sale(db, lambda: _create_case(data, db, user), actor=user)
+
+
+def _create_case(data: CaseCreate, db: Session, user: User) -> PostSaleCase:
     order = lock_web_order(db, data.order_id)
     if order.customer_id != user.id:
         raise HTTPException(status_code=404, detail="Pedido no encontrado")
@@ -210,24 +333,31 @@ def create_case(
     if data.kind == "return":
         if data.order_item_id is None or data.qty <= 0:
             raise HTTPException(status_code=422, detail="Indica producto y cantidad a devolver")
-        item = db.query(OrderItem).filter(
-            OrderItem.id == data.order_item_id,
-            OrderItem.order_id == order.id,
-        ).first()
-        if not item:
+        plan = _refund_plan(db, order)
+        line = plan.get(data.order_item_id)
+        if line is None:
             raise HTTPException(status_code=404, detail="Producto no pertenece al pedido")
-        # Todas las solicitudes no rechazadas consumen cupo de devolución.
-        existing = db.query(func.coalesce(func.sum(PostSaleCase.qty), 0)).filter(
-            PostSaleCase.order_item_id == item.id,
+        # Todas las solicitudes no rechazadas consumen cupo físico de devolución.
+        # Lectura bloqueante: si el snapshot anterior ya no permite ver una
+        # fila nueva, MariaDB aborta (1020) y se reinicia toda la transacción.
+        previous = db.query(PostSaleCase).filter(
+            PostSaleCase.order_id == order.id,
+            PostSaleCase.order_item_id == data.order_item_id,
             PostSaleCase.kind == "return",
             PostSaleCase.status != "rejected",
-        ).scalar() or 0
-        if int(existing) + data.qty > item.qty:
+        ).order_by(PostSaleCase.id).populate_existing().with_for_update().all()
+        if any(type(case.qty) is not int or case.qty <= 0 for case in previous):
+            raise HTTPException(409, "Cantidades históricas no conciliables; revisión manual")
+        existing = sum(case.qty for case in previous)
+        try:
+            amount = money(line.amount_for(existing, data.qty))
+        except RefundAllocationError:
             raise HTTPException(
                 status_code=409,
                 detail="La cantidad solicitada supera las unidades disponibles para devolución",
-            )
-        amount = Decimal(item.unit_price) * Decimal(data.qty)
+            ) from None
+        # Estimación. La reserva monetaria definitiva se calcula al solicitar
+        # el reembolso, utilizando las unidades ya asignadas a pagos externos.
     else:
         if data.qty != 0 or data.order_item_id is not None:
             raise HTTPException(
@@ -245,9 +375,7 @@ def create_case(
     db.add(case)
     db.flush()
     _log(db, case, user, "submitted", "Solicitud registrada por el cliente")
-    db.commit()
-    db.refresh(case)
-    return _serialize(db, case)
+    return case
 
 
 @router.get("/mine", response_model=list[CaseOut])
@@ -293,6 +421,11 @@ def review_case(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
+    return _write_post_sale(db, lambda: _review_case(case_id, data, db, admin),
+                            actor=admin, admin=True)
+
+
+def _review_case(case_id: int, data: ReviewIn, db: Session, admin: User) -> PostSaleCase:
     case, _ = _lock_case_and_order(db, case_id)
     if data.status not in REVIEW_TRANSITIONS.get(case.status, set()):
         raise HTTPException(status_code=409, detail="Transición posventa no permitida")
@@ -310,9 +443,7 @@ def review_case(
     if data.status in ("closed", "rejected"):
         case.resolved_at = datetime.utcnow()
     _log(db, case, admin, data.status, data.note.strip())
-    db.commit()
-    db.refresh(case)
-    return _serialize(db, case)
+    return case
 
 
 @router.post("/{case_id}/receive", response_model=CaseOut)
@@ -322,6 +453,11 @@ def receive_return(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
+    return _write_post_sale(db, lambda: _receive_return(case_id, data, db, admin),
+                            actor=admin, admin=True)
+
+
+def _receive_return(case_id: int, data: ReceiveIn, db: Session, admin: User) -> PostSaleCase:
     case, order = _lock_case_and_order(db, case_id)
     if case.kind != "return" or case.status != "approved":
         raise HTTPException(
@@ -373,9 +509,7 @@ def receive_return(
     _log(db, case, admin, "received", (
         f"Mercancía recibida ({data.condition}). {data.note.strip()}"
     ))
-    db.commit()
-    db.refresh(case)
-    return _serialize(db, case)
+    return case
 
 
 @router.post("/{case_id}/request-refund", response_model=CaseOut)
@@ -385,26 +519,34 @@ def request_external_refund(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
+    return _write_post_sale(db, lambda: _request_external_refund(case_id, data, db, admin),
+                            actor=admin, admin=True)
+
+
+def _request_external_refund(case_id: int, data: RefundRequestIn, db: Session, admin: User) -> PostSaleCase:
     case, order = _lock_case_and_order(db, case_id)
     if case.kind != "return" or case.status != "received":
         raise HTTPException(status_code=409, detail="Debe recibirse la devolución aprobada")
-    if case.refund_status != "not_requested" or not case.refund_amount:
+    if case.refund_status != "not_requested":
         raise HTTPException(status_code=409, detail="La solicitud ya tiene un reembolso asociado")
-    if order.payment_method is None or order.paid_at is None:
-        raise HTTPException(status_code=409, detail="Pago del pedido no verificable")
-    # No se reembolsa más del valor abonado ni del importe original del artículo.
-    other = db.query(func.coalesce(func.sum(PostSaleCase.refund_amount), 0)).filter(
-        PostSaleCase.order_id == order.id,
-        PostSaleCase.id != case.id,
-        PostSaleCase.refund_status.in_(["pending_external", "externally_recorded"]),
-    ).scalar() or Decimal("0")
-    if Decimal(other) + case.refund_amount > order.total_amount:
-        raise HTTPException(status_code=409, detail="Excede el importe pagado del pedido")
+    _require_refundable_order(order)
+    plan = _refund_plan(db, order)
+    used = _refund_ledger(db, order, plan)
+    line = plan.get(case.order_item_id)
+    if line is None:
+        raise HTTPException(409, "Artículo de devolución no conciliable")
+    try:
+        amount = line.amount_for(used[case.order_item_id], case.qty)
+    except RefundAllocationError:
+        raise HTTPException(409, "Excede el cupo monetario del artículo") from None
+    if amount <= 0:
+        raise HTTPException(409, "No existe importe de mercancía pendiente de reembolso")
+    # La cifra previa era estimada (o histórica, sin descuento). Solo se fija
+    # antes de enviar el importe a la operación externa, nunca después.
+    case.refund_amount = money(amount)
     case.refund_status = "pending_external"
     _log(db, case, admin, "refund_requested", data.note.strip())
-    db.commit()
-    db.refresh(case)
-    return _serialize(db, case)
+    return case
 
 
 @router.post("/{case_id}/record-refund", response_model=CaseOut)
@@ -414,8 +556,13 @@ def record_external_refund(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
-    case, _ = _lock_case_and_order(db, case_id)
-    if case.refund_status != "pending_external":
+    return _write_post_sale(db, lambda: _record_external_refund(case_id, data, db, admin),
+                            actor=admin, admin=True, refund_reference=data.external_reference)
+
+
+def _record_external_refund(case_id: int, data: RecordRefundIn, db: Session, admin: User) -> PostSaleCase:
+    case, order = _lock_case_and_order(db, case_id)
+    if case.kind != "return" or case.status != "received" or case.refund_status != "pending_external":
         raise HTTPException(
             status_code=409, detail="No existe un reembolso externo pendiente",
         )
@@ -424,6 +571,11 @@ def record_external_refund(
             status_code=422,
             detail="Se requiere verificar fuera del sistema el movimiento real",
         )
+    _require_refundable_order(order)
+    plan = _refund_plan(db, order)
+    _refund_ledger(db, order, plan)
+    if Decimal(data.confirmed_amount) != case.refund_amount:
+        raise HTTPException(409, "El importe externo no coincide con el importe reservado; conciliar")
     used = db.query(PostSaleCase.id).filter(
         PostSaleCase.refund_reference == data.external_reference,
     ).first()
@@ -432,10 +584,8 @@ def record_external_refund(
     case.refund_status = "externally_recorded"
     case.refund_reference = data.external_reference
     case.refund_recorded_at = datetime.utcnow()
+    # UNIQUE global: comprobar antes de fidelización, en la misma transacción.
+    db.flush()
     reverse_refunded_items(db, case)
-    _log(db, case, admin, "refund_externally_recorded", (
-        f"Referencia externa: {data.external_reference}. {data.confirmation_note}"
-    ))
-    db.commit()
-    db.refresh(case)
-    return _serialize(db, case)
+    _log(db, case, admin, "refund_externally_recorded", data.confirmation_note)
+    return case

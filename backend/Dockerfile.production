@@ -1,15 +1,43 @@
 # E.5.2 — imagen separada: NO sustituye backend/Dockerfile de desarrollo.
-FROM python:3.12-slim
+FROM python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc AS hjstore_runtime_base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends gcc default-libmysqlclient-dev pkg-config \
-    && rm -rf /var/lib/apt/lists/*
-COPY requirements.txt ./
+# REM-09.B: runtime sin compiladores; rechazar distribuciones fuente.
+ENV PIP_ONLY_BINARY=:all:
+RUN printf '%s\n' 'https://dl-cdn.alpinelinux.org/alpine/v3.25/main' 'https://dl-cdn.alpinelinux.org/alpine/v3.25/community' > /etc/apk/repositories && apk --repositories-file /etc/apk/repositories --no-cache upgrade
+COPY requirements.txt requirements-production-constraints.txt ./
 RUN python -m pip install --disable-pip-version-check pip==26.2 --no-cache-dir \
-    && python -m pip install --no-cache-dir -r requirements.txt \
-    && groupadd --system appgroup && useradd --system --gid appgroup --home /app appuser \
+    && python -m pip install --no-cache-dir -r requirements.txt -c requirements-production-constraints.txt \
+    && addgroup -g 10001 appgroup && adduser -D -H -u 10001 -G appgroup -h /app -s /sbin/nologin appuser \
     && mkdir -p /app/uploads && chown -R appuser:appgroup /app
 COPY --chown=appuser:appgroup . .
 USER appuser
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--no-proxy-headers"]
+
+USER root
+RUN mkdir -p /usr/local/libexec/hjstorevp && chown 0:0 /usr/local/libexec /usr/local/libexec/hjstorevp && chmod 0755 /usr/local/libexec /usr/local/libexec/hjstorevp
+COPY --chown=0:0 --chmod=0444 scripts/pillow_backport.py /usr/local/libexec/hjstorevp/pillow_backport.py
+RUN chown 0:0 /usr/local/libexec/hjstorevp /usr/local/libexec/hjstorevp/pillow_backport.py && chmod 0755 /usr/local/libexec /usr/local/libexec/hjstorevp && chmod 0444 /usr/local/libexec/hjstorevp/pillow_backport.py && rm -f /app/scripts/pillow_backport.py
+USER appuser
+RUN test "$(id -u)" -ne 0 && test -x /usr/local/libexec && test -x /usr/local/libexec/hjstorevp && test -r /usr/local/libexec/hjstorevp/pillow_backport.py && test ! -w /usr/local/libexec/hjstorevp/pillow_backport.py && test ! -w /usr/local/libexec/hjstorevp && test -r /app/scripts/bootstrap_admin.py && test ! -e /app/scripts/pillow_backport.py && echo PILLOW_HELPER_NONROOT_ACCESS_OK
+
+# PROD-FINAL-03.B: reproducible upstream security backport; temporary until official release.
+FROM hjstore_runtime_base AS hjstore_pillow_compiler
+USER root
+RUN apk add --no-cache libgcc=15.2.0-r9 jansson=2.15.1-r0 libstdc++=15.2.0-r9 zstd-libs=1.6.0-r1 binutils=2.45.1-r1 libmagic=5.48-r0 file=5.48-r0 libgcc-static=15.2.0-r9 libgomp=15.2.0-r9 libatomic=15.2.0-r9 gmp=6.3.0-r4 isl26=0.26-r2 mpfr4=4.2.2-r0 mpc1=1.3.1-r1 gcc=15.2.0-r9 libstdc++-dev=15.2.0-r9 musl-dev=1.2.6-r9 g++=15.2.0-r9 make=4.4.1-r4 fortify-headers=3.0.2-r0 patch=2.8.1-r0 build-base=0.5-r4
+WORKDIR /build
+RUN python -B /usr/local/libexec/hjstorevp/pillow_backport.py prepare
+RUN set -eu; mkdir -p /out; \
+    suffix="$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"; \
+    inc="$(python -c 'import sysconfig; print(sysconfig.get_path("include"))')"; \
+    cc -shared -fPIC -O2 -fno-strict-aliasing -I"$inc" -I/build/src -I/build/src/libImaging \
+       /build/src/_imagingmath.c -lm -o "/out/_imagingmath$suffix"; \
+    strip --strip-unneeded "/out/_imagingmath$suffix"; \
+    test -s "/out/_imagingmath$suffix"
+FROM hjstore_runtime_base AS production
+USER root
+COPY --from=hjstore_pillow_compiler /out/ /patchout/
+RUN python -B /usr/local/libexec/hjstorevp/pillow_backport.py install && rm -rf /patchout
+USER appuser
+RUN python -B /usr/local/libexec/hjstorevp/pillow_backport.py verify

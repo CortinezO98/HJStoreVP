@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends
 from app.core.config import settings
 from app.core.deps import require_admin
 from app.services.credito import addi_enabled, sistecreditos_enabled
+from app.services.wompi import wompi_enabled
 
 router = APIRouter(prefix="/integrations", tags=["Centro de integraciones"])
 
@@ -17,11 +18,7 @@ def record(key, title, group, stage, status, detail, path=None):
 
 @router.get("/overview")
 def overview(_=Depends(require_admin)):
-    wompi_keys = all((
-        settings.WOMPI_PUBLIC_KEY, settings.WOMPI_PRIVATE_KEY,
-        settings.WOMPI_INTEGRITY_SECRET, settings.WOMPI_EVENTS_SECRET
-    ))
-    wompi_live = settings.ENVIRONMENT == "production" and settings.WOMPI_ALLOW_LIVE_PAYMENTS and settings.WOMPI_ENV == "production"
+    wompi_ready = wompi_enabled()
     smtp_ready = all((settings.SMTP_HOST, settings.SMTP_USER, settings.SMTP_PASSWORD, settings.EMAILS_FROM))
     notifications_on = smtp_ready and settings.EMAIL_NOTIFICATIONS_ENABLED and (
         settings.ENVIRONMENT != "production" or settings.EMAIL_LIVE_DELIVERY_ALLOWED
@@ -32,8 +29,8 @@ def overview(_=Depends(require_admin)):
     )
     integrations = [
         record("wompi", "Wompi", "Pagos", "checkout implementado",
-               "habilitado_por_configuracion" if wompi_keys and (settings.WOMPI_ENV != "production" or wompi_live) else "pendiente_configuracion",
-               "Llaves presentes y ambiente permitido (no acredita conexión ni cobros)" if wompi_keys and (settings.WOMPI_ENV != "production" or wompi_live) else "Completar llaves y habilitación apropiada antes de cobrar", "/pedidos-web"),
+               "habilitado_por_configuracion" if wompi_ready else "pendiente_configuracion",
+               "Llaves y ambiente validados (no acredita conexión ni cobros)" if wompi_ready else "Wompi deshabilitado: revisar ambiente, llaves y autorización de cobros", "/pedidos-web"),
         record("addi", "Addi", "Pagos", "integración sujeta a proveedor",
                "habilitado_por_configuracion" if addi_enabled() else "pendiente_configuracion",
                "Sandbox autorizado; no acredita conexión" if addi_enabled() else "Integración no verificada o deshabilitada", "/pedidos-web"),

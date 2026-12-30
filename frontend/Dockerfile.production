@@ -1,5 +1,6 @@
 # Construcción de Vite: VITE_* es PÚBLICO y queda embebido en JS.
-FROM node:24-alpine AS builder
+FROM docker.io/library/node@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
+RUN set -eu; printf '%s\n' 'https://dl-cdn.alpinelinux.org/alpine/v3.25/main' 'https://dl-cdn.alpinelinux.org/alpine/v3.25/community' > /etc/apk/repositories && apk --repositories-file /etc/apk/repositories --no-cache upgrade
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -14,7 +15,18 @@ RUN test -n "$VITE_API_URL" && test -n "$VITE_ADMIN_URL" && npm run build \
 
 RUN node scripts/render-security-headers.mjs "$VITE_API_URL" security-headers.conf /tmp/security-headers.conf
 
-FROM nginxinc/nginx-unprivileged:stable-alpine
+FROM ghcr.io/nginx/nginx-unprivileged@sha256:b21a4fb0c5ab736b3f6f6f268d1b99880a1e5b3d45bab58791280ec317aaa25d
+USER root
+RUN set -eu; \
+    apk info -v | grep '^nginx' | sort > /tmp/nginx-packages.before; \
+    sha256sum /usr/sbin/nginx > /tmp/nginx-bin.before; \
+    if [ -d /usr/lib/nginx/modules ]; then find -L /usr/lib/nginx/modules -type f -name '*.so' -exec sha256sum {} \; | sort >> /tmp/nginx-bin.before; fi; \
+    printf '%s\n' 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main' > /etc/apk/repositories && apk --repositories-file /etc/apk/repositories --repository https://nginx.org/packages/alpine/v3.24/main --no-cache upgrade; \
+    apk info -v | grep '^nginx' | sort > /tmp/nginx-packages.after; \
+    cmp /tmp/nginx-packages.before /tmp/nginx-packages.after; \
+    sha256sum -c /tmp/nginx-bin.before; \
+    rm -f /tmp/nginx-packages.before /tmp/nginx-packages.after /tmp/nginx-bin.before
+USER 101
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx.production.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder /tmp/security-headers.conf /etc/nginx/security-headers.conf

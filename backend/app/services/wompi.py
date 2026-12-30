@@ -24,9 +24,17 @@ WOMPI_API_URLS = {
 
 
 def wompi_enabled() -> bool:
-    """Fail-closed: 4 credentials for selected environment and production opt-in."""
+    """Aislar ambientes y exigir las cuatro llaves correspondientes."""
     environment = settings.WOMPI_ENV
     if environment not in WOMPI_API_URLS:
+        return False
+    if settings.ENVIRONMENT == "production":
+        if environment != "production" or not settings.WOMPI_ALLOW_LIVE_PAYMENTS:
+            return False
+    elif settings.ENVIRONMENT in ("development", "test", "staging"):
+        if environment != "sandbox" or settings.WOMPI_ALLOW_LIVE_PAYMENTS:
+            return False
+    else:
         return False
     prefix = "test" if environment == "sandbox" else "prod"
     expected = {
@@ -41,11 +49,6 @@ def wompi_enabled() -> bool:
         "integrity": settings.WOMPI_INTEGRITY_SECRET,
         "events": settings.WOMPI_EVENTS_SECRET,
     }
-    if environment == "production" and (
-        not settings.WOMPI_ALLOW_LIVE_PAYMENTS
-        or settings.ENVIRONMENT != "production"
-    ):
-        return False
     return all(
         isinstance(configured[k], str)
         and configured[k].startswith(prefix_value)
@@ -119,6 +122,9 @@ def verify_webhook_signature(event: dict, signature_header: str = "") -> bool:
     """
     if not wompi_enabled() or not isinstance(event, dict):
         return False
+    expected_env = "test" if settings.WOMPI_ENV == "sandbox" else "prod"
+    if event.get("environment") != expected_env:
+        return False
     try:
         signature_data = event["signature"]
         properties = signature_data["properties"]
@@ -164,4 +170,6 @@ async def get_transaction(transaction_id: str) -> dict:
         result = response.json()["data"]
         if not isinstance(result, dict):
             raise ValueError("Respuesta Wompi inválida")
+        if isinstance(result.get("id"), bool) or str(result.get("id") or "") != transaction_id:
+            raise ValueError("ID de respuesta Wompi inconsistente")
         return result

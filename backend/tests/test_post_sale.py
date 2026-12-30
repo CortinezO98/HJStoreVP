@@ -85,10 +85,45 @@ def test_return_received_once_and_external_refund_recorded(client, auth_headers)
     )
     assert request.status_code == 200, request.text
     assert request.json()["refund_status"] == "pending_external"
+    confirmed_amount = request.json()["refund_amount"]
+    assert confirmed_amount == "15000.00"
+    base_record = {
+        "external_reference": "REF-ABC123",
+        "confirmation_note": "Comprobante externo contrastado con proveedor",
+        "explicitly_verified_externally": True,
+        "confirmed_amount": confirmed_amount,
+        "confirmed_currency": "COP",
+    }
+    path = f"/api/v1/post-sale/{case_id}/record-refund"
+    invalid = [
+        ({key: value for key, value in base_record.items() if key != "confirmed_amount"}, 422),
+        ({key: value for key, value in base_record.items() if key != "confirmed_currency"}, 422),
+        ({**base_record, "confirmed_currency": "USD"}, 422),
+        ({**base_record, "confirmed_amount": 15000}, 422),
+        ({**base_record, "confirmed_amount": "1.5e4"}, 422),
+        ({**base_record, "confirmed_amount": "15000.001"}, 422),
+        ({**base_record, "confirmed_amount": "15000.01"}, 409),
+        ({**base_record, "confirmed_amount": "14999.99"}, 409),
+        ({**base_record, "explicitly_verified_externally": "true"}, 422),
+    ]
+    for payload, status in invalid:
+        response = client.post(path, json=payload, headers=auth_headers)
+        assert response.status_code == status, response.text
+    check = TestingSession()
+    try:
+        pending = check.get(PostSaleCase, case_id)
+        assert pending.refund_status == "pending_external"
+        assert pending.refund_reference is None
+        assert check.query(PostSaleEvent).filter_by(
+            case_id=case_id, action="refund_externally_recorded"
+        ).count() == 0
+    finally:
+        check.close()
     denied = client.post(
         f"/api/v1/post-sale/{case_id}/record-refund",
         json={"external_reference": "REF-ABC123", "confirmation_note": "No verificado aún",
-              "explicitly_verified_externally": False},
+              "explicitly_verified_externally": False,
+              "confirmed_amount": confirmed_amount, "confirmed_currency": "COP"},
         headers=auth_headers,
     )
     assert denied.status_code == 422
@@ -96,7 +131,8 @@ def test_return_received_once_and_external_refund_recorded(client, auth_headers)
         f"/api/v1/post-sale/{case_id}/record-refund",
         json={"external_reference": "REF-ABC123",
               "confirmation_note": "Comprobante externo contrastado con proveedor",
-              "explicitly_verified_externally": True},
+              "explicitly_verified_externally": True,
+              "confirmed_amount": confirmed_amount, "confirmed_currency": "COP"},
         headers=auth_headers,
     )
     assert recorded.status_code == 200, recorded.text
@@ -105,7 +141,8 @@ def test_return_received_once_and_external_refund_recorded(client, auth_headers)
         f"/api/v1/post-sale/{case_id}/record-refund",
         json={"external_reference": "REF-ABC123",
               "confirmation_note": "Intento duplicado de reembolso",
-              "explicitly_verified_externally": True},
+              "explicitly_verified_externally": True,
+              "confirmed_amount": confirmed_amount, "confirmed_currency": "COP"},
         headers=auth_headers,
     ).status_code == 409
     db = TestingSession()

@@ -112,6 +112,8 @@ def test_credit_draft_requires_completed_external_refund(client, auth_headers):
             "external_reference": "EXT-COMP123",
             "confirmation_note": "Movimiento cotejado externamente con comprobante",
             "explicitly_verified_externally": True,
+            "confirmed_amount": "15000.00",
+            "confirmed_currency": "COP",
         }, headers=auth_headers,
     ).status_code == 200
 

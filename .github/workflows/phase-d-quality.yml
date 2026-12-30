@@ -66,8 +66,8 @@ jobs:
           node-version: '24'
       - name: Instalar dependencias bloqueadas
         run: npm ci --no-audit --no-fund
-      - name: Bloquear avisos altos o criticos npm
-        run: npm audit --audit-level=high
+      - name: Bloquear avisos moderados, altos o criticos npm
+        run: npm audit --audit-level=moderate --package-lock-only --include=dev --include=optional --include=peer
       - name: Verificar contratos administrativos
         run: node scripts/verify-admin-modules.mjs
       - name: Compilar panel
@@ -91,8 +91,8 @@ jobs:
           node-version: '24'
       - name: Instalar dependencias bloqueadas
         run: npm ci --no-audit --no-fund
-      - name: Bloquear avisos altos o criticos npm
-        run: npm audit --audit-level=high
+      - name: Bloquear avisos moderados, altos o criticos npm
+        run: npm audit --audit-level=moderate --package-lock-only --include=dev --include=optional --include=peer
       - name: Verificar rutas y checkout de tienda
         run: npm run verify:routes
       - name: Verificar contrato del carrito y checkout (Fase E.2)
@@ -116,12 +116,14 @@ jobs:
       - name: Preparar inventario npm reproducible
         working-directory: frontend-admin
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Auditoria npm (fallos de herramienta bloquean, vulnerabilidades se reportan)
+      - name: Auditoria npm del panel
+        id: admin_audit
+        continue-on-error: true
         working-directory: frontend-admin
         shell: bash
         run: |
           set +e
-          npm audit --audit-level=high --json > ../admin-dependency-audit.json 2> ../npm-audit-errors.txt
+          npm audit --audit-level=moderate --package-lock-only --include=dev --include=optional --include=peer --json > ../admin-dependency-audit.json 2> ../npm-audit-errors.txt
           code=$?
           set -e
           echo "npm_audit_exit=$code" >> "$GITHUB_ENV"
@@ -133,19 +135,18 @@ jobs:
           python ../scripts/ci/summarize_dependency_audit.py npm ../admin-dependency-audit.json
           python ../scripts/ci/triage_dependency_audits.py npm ../admin-dependency-audit.json --project 'Panel administrativo' --output ../admin-audit-triage.md
           cat ../admin-audit-triage.md >> "$GITHUB_STEP_SUMMARY"
-          if [ "$code" -eq 1 ]; then
-            echo "::error::El panel contiene hallazgos npm altos o criticos."
-            exit 1
-          fi
+          python ../scripts/ci/enforce_dependency_audit.py npm ../admin-dependency-audit.json --scanner-code "$code"
       - name: Preparar inventario npm de tienda publica
         working-directory: frontend
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Auditoria npm de tienda publica
+        id: store_audit
+        continue-on-error: true
         working-directory: frontend
         shell: bash
         run: |
           set +e
-          npm audit --audit-level=high --json > ../store-dependency-audit.json 2> ../store-npm-audit-errors.txt
+          npm audit --audit-level=moderate --package-lock-only --include=dev --include=optional --include=peer --json > ../store-dependency-audit.json 2> ../store-npm-audit-errors.txt
           code=$?
           set -e
           if [ "$code" -gt 1 ]; then
@@ -156,21 +157,27 @@ jobs:
           python ../scripts/ci/summarize_dependency_audit.py npm ../store-dependency-audit.json
           python ../scripts/ci/triage_dependency_audits.py npm ../store-dependency-audit.json --project 'Tienda publica' --output ../store-audit-triage.md
           cat ../store-audit-triage.md >> "$GITHUB_STEP_SUMMARY"
-          if [ "$code" -eq 1 ]; then
-            echo "::error::La tienda contiene hallazgos npm altos o criticos."
-            exit 1
-          fi
-      - name: Preparar auditoria Python
+          python ../scripts/ci/enforce_dependency_audit.py npm ../store-dependency-audit.json --scanner-code "$code"
+      - name: Preparar inventario Python y auditor independientes
         shell: bash
         run: |
-          python -m pip install --disable-pip-version-check pip==26.2
-          python -m pip install --disable-pip-version-check pip-audit
-      - name: Auditoria Python (fallos de herramienta bloquean, vulnerabilidades se reportan)
+          python -m venv "$RUNNER_TEMP/hj-audit-app"
+          "$RUNNER_TEMP/hj-audit-app/bin/python" -m pip install --disable-pip-version-check pip==26.2
+          "$RUNNER_TEMP/hj-audit-app/bin/python" -m pip install -r backend/requirements.txt -c backend/requirements-production-constraints.txt --only-binary=:all:
+          "$RUNNER_TEMP/hj-audit-app/bin/python" -m pip check
+          "$RUNNER_TEMP/hj-audit-app/bin/python" -m pip list --disable-pip-version-check --format=freeze > backend-installed.txt
+          python -B scripts/ci/verify_container_os.py --inventory backend-installed.txt
+          python -m venv "$RUNNER_TEMP/hj-audit-tool"
+          "$RUNNER_TEMP/hj-audit-tool/bin/python" -m pip install --disable-pip-version-check pip==26.2
+          "$RUNNER_TEMP/hj-audit-tool/bin/python" -m pip install --disable-pip-version-check pip-audit==2.10.1
+      - name: Auditoria Python de versiones instaladas (incluido pip)
+        id: python_audit
+        continue-on-error: true
         working-directory: backend
         shell: bash
         run: |
           set +e
-          python -m pip_audit --requirement requirements.txt --format json > ../backend-dependency-audit.json 2> ../pip-audit-errors.txt
+          "$RUNNER_TEMP/hj-audit-tool/bin/python" -m pip_audit --requirement ../backend-installed.txt --no-deps --disable-pip --format json > ../backend-dependency-audit.json 2> ../pip-audit-errors.txt
           code=$?
           set -e
           echo "pip_audit_exit=$code" >> "$GITHUB_ENV"
@@ -182,8 +189,18 @@ jobs:
           python ../scripts/ci/summarize_dependency_audit.py python ../backend-dependency-audit.json
           python ../scripts/ci/triage_dependency_audits.py python ../backend-dependency-audit.json --project 'Backend Python' --output ../backend-audit-triage.md
           cat ../backend-audit-triage.md >> "$GITHUB_STEP_SUMMARY"
-          if [ "$code" -eq 1 ]; then
-            echo "::error::El backend contiene vulnerabilidades Python conocidas."
+          python ../scripts/ci/enforce_dependency_audit.py python ../backend-dependency-audit.json --scanner-code "$code" --inventory ../backend-installed.txt
+      - name: Gate obligatorio de las tres auditorias
+        if: always()
+        shell: bash
+        env:
+          ADMIN_RESULT: ${{ steps.admin_audit.outcome }}
+          STORE_RESULT: ${{ steps.store_audit.outcome }}
+          PYTHON_RESULT: ${{ steps.python_audit.outcome }}
+        run: |
+          printf 'Admin=%s | Tienda=%s | Python=%s\n' "$ADMIN_RESULT" "$STORE_RESULT" "$PYTHON_RESULT"
+          if [ "$ADMIN_RESULT" != success ] || [ "$STORE_RESULT" != success ] || [ "$PYTHON_RESULT" != success ]; then
+            echo "::error::Hay hallazgos bloqueantes o auditorias incompletas."
             exit 1
           fi
       - name: Publicar informes para revision
@@ -195,6 +212,7 @@ jobs:
             admin-dependency-audit.json
             store-dependency-audit.json
             backend-dependency-audit.json
+            backend-installed.txt
             admin-audit-triage.md
             store-audit-triage.md
             backend-audit-triage.md

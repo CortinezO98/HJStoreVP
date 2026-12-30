@@ -12,10 +12,12 @@ from pydantic import BaseModel, Field, field_validator
 from typing import Optional, Literal
 
 from app.db.session import get_db
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, require_super_admin
 from app.core.config import settings
 from app.models.models import User, Order, OrderStatus, OrderChannel, OrderItem
 from app.services.stock_reservations import cancel_web_order, lock_web_order, mark_paid
+from app.services.wompi_observations import persist_wompi_result
+from app.services.payment_limits import reserve_payment_quota
 from app.services.wompi import (
     build_checkout_url, verify_webhook_signature as verify_wompi_sig,
     get_transaction as get_wompi_transaction, wompi_enabled,
@@ -172,6 +174,7 @@ async def initiate_payment(
 
         if not is_wompi_enabled:
             raise HTTPException(status_code=503, detail="Wompi no está configurado")
+        await reserve_payment_quota("wompi", "checkout", current_user.id)
         try:
             url = build_checkout_url(
                 order_number=order.order_number,
@@ -193,6 +196,7 @@ async def initiate_payment(
     elif method == "sistecreditos":
         if not sistecreditos_enabled():
             raise HTTPException(status_code=503, detail="Sistecréditos no está configurado")
+        await reserve_payment_quota("sistecreditos", "initiate", current_user.id)
         try:
             url = await build_sistecreditos_url(
             order_number=order.order_number,
@@ -230,6 +234,9 @@ async def initiate_payment(
         # Registrar intención ANTES de invocar al proveedor. Si la llamada
         # remota funciona pero la respuesta se pierde, no generar otra
         # solicitud que pueda producir una segunda aprobación.
+        # Reservar las dos llamadas (OAuth y aplicación) antes de persistir
+        # el marcador. Un 429/503 de cuotas no deja una iniciación incierta.
+        await reserve_payment_quota("addi", "initiate", current_user.id)
         attempt_marker = "INITIATING-" + uuid.uuid4().hex
         order.payment_method = "addi"
         order.payment_ref = attempt_marker
@@ -296,13 +303,17 @@ def apply_wompi_transaction(db: Session, order: Order, tx: dict) -> dict:
     if order.payment_method not in (None, "wompi"):
         raise HTTPException(status_code=409, detail="El pedido usa otra pasarela")
     failed_attempt = provider_status in ("DECLINED", "ERROR", "VOIDED")
+    locally_paid = order.status in (
+        OrderStatus.PAID, OrderStatus.PREPARING,
+        OrderStatus.SHIPPED, OrderStatus.DELIVERED,
+    )
+    # Un pedido histórico pagado sin ID no permite demostrar cuál fue su cobro.
+    if locally_paid and not order.payment_ref:
+        raise HTTPException(409, "Pago histórico sin referencia; conciliación requerida")
     if order.payment_ref and str(order.payment_ref) != str(tx_id):
         # Wompi puede notificar varios intentos con la misma referencia.
         # Una notificación tardía de otro intento fallido no revierte un pago.
-        if failed_attempt and order.status in (
-            OrderStatus.PAID, OrderStatus.PREPARING,
-            OrderStatus.SHIPPED, OrderStatus.DELIVERED,
-        ):
+        if failed_attempt and locally_paid:
             return {"status": "paid", "changed": False}
         # Una aprobación distinta requiere conciliación; nunca se registra
         # como una segunda venta ni se altera la referencia del primer pago.
@@ -326,7 +337,16 @@ def apply_wompi_transaction(db: Session, order: Order, tx: dict) -> dict:
         if order.status == OrderStatus.CANCELLED:
             return {"status": "cancelled", "changed": False}
         raise HTTPException(status_code=409, detail="Pedido pagado con resultado contradictorio")
-    return {"status": "pending", "changed": False}
+    if provider_status == "PENDING":
+        if locally_paid:
+            raise HTTPException(409, "Pedido pagado con resultado pendiente contradictorio")
+        if order.status == OrderStatus.PENDING and order.payment_method is None:
+            order.payment_method = "wompi"
+            return {"status": "pending", "changed": True}
+        if order.status != OrderStatus.PENDING:
+            raise HTTPException(409, "Pago pendiente en pedido con estado incompatible; conciliar")
+        return {"status": "pending", "changed": False}
+    raise HTTPException(409, "Estado Wompi desconocido; conciliación requerida")
 
 
 @router.post("/webhook/wompi", status_code=status.HTTP_200_OK)
@@ -352,32 +372,42 @@ async def wompi_webhook(request: Request, db: Session = Depends(get_db)):
     event_tx = data_block.get("transaction")
     if not isinstance(event_tx, dict) or not isinstance(event_tx.get("id"), (str, int)):
         raise HTTPException(status_code=400, detail="Transacción inválida")
-    if isinstance(event_tx.get("id"), bool) or not str(event_tx["id"]).strip():
+    transaction_id = str(event_tx["id"])
+    if (isinstance(event_tx["id"], bool) or not 1 <= len(transaction_id) <= 128
+            or not all(c.isascii() and (c.isalnum() or c in "-_") for c in transaction_id)):
         raise HTTPException(status_code=400, detail="ID de transacción inválido")
+    # Solo una notificación autenticada y válida consume presupuesto.
+    await reserve_payment_quota("wompi", "webhook", transaction_id)
     try:
-        tx = await get_wompi_transaction(str(event_tx["id"]))
+        tx = await get_wompi_transaction(transaction_id)
     except (httpx.HTTPError, ValueError, KeyError):
         raise HTTPException(status_code=503, detail="No fue posible consultar Wompi")
-    if tx.get("reference") != event_tx.get("reference"):
-        raise HTTPException(status_code=409, detail="Referencia del evento no coincide")
-
+    # La búsqueda usa exclusivamente la referencia consultada al proveedor.
+    reference = tx.get("reference")
+    if not isinstance(reference, str) or not reference or len(reference) > 255:
+        raise HTTPException(status_code=409, detail="Referencia Wompi inválida")
     order = db.query(Order).filter(
-        Order.order_number == tx.get("reference"),
+        Order.order_number == reference,
         Order.channel == OrderChannel.WEB,
     ).first()
-    if not order:
-        raise HTTPException(status_code=404, detail="Pedido no encontrado")
-
-    order = lock_web_order(db, order.id)
-    result = apply_wompi_transaction(db, order, tx)
-    if result["changed"]:
-        db.commit()
+    if order is not None:
+        order = lock_web_order(db, order.id)
+    result = persist_wompi_result(
+        db, order, tx, requested_id=str(event_tx["id"]),
+        environment=settings.WOMPI_ENV, source="webhook",
+        apply_transaction=apply_wompi_transaction,
+        event_reference_mismatch=reference != event_tx.get("reference"),
+    )
     return {"status": result["status"]}
 
 
 class WompiReconcileRequest(BaseModel):
-    order_number: str
-    transaction_id: str
+    order_number: str = Field(min_length=1, max_length=50)
+    transaction_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class WompiAdminReconcileRequest(WompiReconcileRequest):
+    model_config = {"extra": "forbid"}
 
 
 @router.post("/wompi/reconcile")
@@ -396,15 +426,48 @@ async def reconcile_wompi(
     ).first()
     if not order:
         raise HTTPException(status_code=404, detail="Pedido no encontrado")
+    await reserve_payment_quota("wompi", "customer", current_user.id)
     try:
         tx = await get_wompi_transaction(data.transaction_id)
     except (httpx.HTTPError, ValueError, KeyError):
         raise HTTPException(status_code=503, detail="No fue posible verificar la transacción")
     order = lock_web_order(db, order.id)
-    result = apply_wompi_transaction(db, order, tx)
-    if result["changed"]:
-        db.commit()
-    return result
+    return persist_wompi_result(
+        db, order, tx, requested_id=data.transaction_id,
+        environment=settings.WOMPI_ENV, source="customer",
+        apply_transaction=apply_wompi_transaction,
+    )
+
+
+@router.post("/wompi/admin-reconcile")
+async def admin_reconcile_wompi(
+    data: WompiAdminReconcileRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    """Recuperar un resultado verificado. No crea cobros ni libera reservas."""
+    if not wompi_enabled():
+        raise HTTPException(503, "Wompi no configurado")
+    order = db.query(Order).filter(
+        Order.order_number == data.order_number,
+        Order.channel == OrderChannel.WEB,
+    ).first()
+    if order is None:
+        raise HTTPException(404, "Pedido web no encontrado")
+    if order.payment_method not in (None, "wompi"):
+        raise HTTPException(409, "El pedido usa otra pasarela")
+    await reserve_payment_quota("wompi", "admin", current_user.id)
+    try:
+        tx = await get_wompi_transaction(data.transaction_id)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        raise HTTPException(503, "No fue posible verificar la transacción") from None
+    order = lock_web_order(db, order.id)
+    return persist_wompi_result(
+        db, order, tx, requested_id=data.transaction_id,
+        environment=settings.WOMPI_ENV, source="admin",
+        actor_user_id=current_user.id,
+        apply_transaction=apply_wompi_transaction,
+    )
 
 
 # ── Webhook: Sistecréditos ────────────────────────────────────────────────────
@@ -450,6 +513,7 @@ async def _credit_webhook(request, db, provider, verify, fetch, signature_header
         raise HTTPException(status_code=400, detail="Evento inválido o incompleto") from None
 
     # La firma solo autentica el aviso; el estado comercial proviene de la API.
+    await reserve_payment_quota(provider, "webhook", transaction_id)
     try:
         tx = await fetch(transaction_id)
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
