@@ -117,7 +117,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.production
-    restart: on-failure
+    restart: unless-stopped
     environment:
       <<: *backend-env
       ORDER_EXPIRATION_WORKER_ENABLED: "${ORDER_EXPIRATION_WORKER_ENABLED:-false}"
